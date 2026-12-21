@@ -11,17 +11,20 @@ enum { max_data = 256, status_bytes = 2 };
 static int exchange(const struct usim_reader *r, const uint8_t *cmd, size_t len, uint8_t *buf)
 {
 	uint8_t follow[5];
+	/* A correction or continuation must never expand a bounded READ BINARY. */
+	const size_t limit = len == 5 && cmd[4] ? cmd[4] : max_data;
 	size_t used = 0;
 	for (int step = 0; step < 8; step++) {
-		size_t n = max_data + status_bytes - used;
+		size_t n = limit + status_bytes - used;
 		int rc = r->transmit(r->ctx, cmd, len, buf + used, &n);
 		if (rc) return rc < 0 ? rc : -EIO;
-		if (n < status_bytes || n > max_data + status_bytes - used) return -EBADMSG;
+		if (n < status_bytes || n > limit + status_bytes - used) return -EBADMSG;
 		n -= status_bytes;
+		if (len == 5 && cmd[4] && n > cmd[4]) return -EBADMSG;
 		uint8_t sw1 = buf[used + n], sw2 = buf[used + n + 1];
-		if (sw1 == 0x6c && len == 5 && !n && sw2 && sw2 <= max_data - used) {
+		if (sw1 == 0x6c && len == 5 && !n && sw2) {
 			/* T=0 cards may supply the exact EF.DIR record size here. */
-			if (cmd[4] == sw2) return -EBADMSG;
+			if (cmd[4] == sw2 || sw2 > limit - used) return -EBADMSG;
 			memmove(follow, cmd, 4);
 			follow[4] = sw2;
 			cmd = follow;
@@ -29,7 +32,7 @@ static int exchange(const struct usim_reader *r, const uint8_t *cmd, size_t len,
 		}
 		used += n;
 		if (sw1 == 0x61) {
-			if ((sw2 ? sw2 : max_data) > max_data - used) return -EBADMSG;
+			if ((sw2 ? sw2 : max_data) > limit - used) return -EBADMSG;
 			memcpy(follow, (uint8_t[]){0x00, 0xc0, 0x00, 0x00, sw2}, sizeof(follow));
 			cmd = follow;
 			len = sizeof(follow);

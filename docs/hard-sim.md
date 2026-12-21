@@ -61,18 +61,32 @@ An absent or unreadable EF.IMSI can also be a card policy or application issue.
 
 ## Tests without hardware
 
-Run these commands from the repository root. They use synthetic card responses.
+Run the four host suites from the repository root. They use synthetic identities
+and simulated hardware. No card reader, serial port, credentials or ESP-IDF
+installation is needed.
 
 ```sh
-mkdir -p .build
-cc -std=c11 -Wall -Wextra -Werror -Icomponents/usim/include \
-  components/usim/tests/usim_test.c components/usim/usim.c -o .build/usim_test
-.build/usim_test
-cc -std=c11 -Wall -Wextra -Werror -Icomponents/usim/include \
-  components/usim/tests/sec1210_test.c components/usim/sec1210.c components/usim/usim.c \
-  -o .build/sec1210_test
-.build/sec1210_test
+scripts/test_usim.sh
+CC=clang scripts/test_usim.sh sanitize
+scripts/test_usim.sh coverage
 ```
+
+| Suite | Checks |
+|---|---|
+| USIM | Exact command sequences, directory bounds, identity digits and padding, access denial, retry and response-size limits |
+| SEC1210 | Card reset data, power sequencing, every truncation of the final identity frame, card changes during waits, stale replies and power-off errors |
+| PC/SC | Reader enumeration, protocol selection, exclusive access, disconnect errors and suppression of the identity on both output streams |
+| ESP32-S3 | GPIO setup, UART errors, reset and cleanup order, tick counter wraparound, shared timeout and console conflict |
+
+CI runs the normal and sanitizer modes. Coverage mode uses Clang, `llvm-profdata`
+and `llvm-cov` and prints the path to an HTML report under `.build/`. The first
+summary covers the two core files. The second includes both applications.
+The application tests compile the real C sources with fake PC/SC and ESP-IDF
+interfaces. The ESP test substitutes the card operation to exercise the UART
+callbacks and timing independently. Branch counts include expanded macros.
+
+Bench tests are still needed to check real card compatibility, signal levels,
+reset timing and removal during a read. No test in this suite attempts LTE attach.
 
 ## Integration boundary
 

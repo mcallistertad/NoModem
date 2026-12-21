@@ -47,14 +47,19 @@ static int list_readers(SCARDCONTEXT context)
 	if (rc != SCARD_S_SUCCESS) return fail("Cannot list PC/SC readers.");
 
 	/* PC/SC returns consecutive NUL-terminated names and an extra NUL. */
-	char *names = malloc(size);
+	const DWORD capacity = size;
+	char *names = malloc(capacity);
 	if (!names) return fail("Out of memory.");
 	rc = SCardListReaders(context, NULL, names, &size);
-	if (rc == SCARD_S_SUCCESS) {
-		for (const char *name = names; *name; name += strlen(name) + 1) puts(name);
+	/* Readers can disappear between calls. Use only a complete multi-string
+	 * within the byte count reported by the second call. */
+	if (rc != SCARD_S_SUCCESS || size > capacity || size < 2 || names[size - 1] || names[size - 2]) {
+		free(names);
+		return fail("Reader list changed. Try again.");
 	}
+	for (const char *name = names; *name; name += strlen(name) + 1) puts(name);
 	free(names);
-	return rc == SCARD_S_SUCCESS ? EXIT_SUCCESS : fail("Reader list changed. Try again.");
+	return EXIT_SUCCESS;
 }
 
 static int probe(SCARDCONTEXT context, const char *name)
@@ -66,12 +71,17 @@ static int probe(SCARDCONTEXT context, const char *name)
 	if ((DWORD)rc == SCARD_E_SHARING_VIOLATION) return fail("Reader is busy.");
 	if ((DWORD)rc == SCARD_E_NO_SMARTCARD) return fail("No card in the selected reader.");
 	if (rc != SCARD_S_SUCCESS) return fail("Cannot connect to the card. Check the reader name with --list.");
+	if (card.protocol != SCARD_PROTOCOL_T0 && card.protocol != SCARD_PROTOCOL_T1) {
+		SCardDisconnect(card.handle, SCARD_LEAVE_CARD);
+		return fail("Unsupported reader protocol.");
+	}
 
 	const struct usim_reader reader = {.ctx = &card, .transmit = transmit};
 	char imsi[16];
 	int result = usim_read_imsi(&reader, imsi);
 	for (size_t i = 0; i < sizeof(imsi); i++) ((volatile char *)imsi)[i] = 0;
-	SCardDisconnect(card.handle, SCARD_LEAVE_CARD);
+	if (SCardDisconnect(card.handle, SCARD_LEAVE_CARD) != SCARD_S_SUCCESS && !result)
+		return fail("Could not release the card.");
 	switch (result) {
 	case 0:
 		puts("USIM identity read OK.");

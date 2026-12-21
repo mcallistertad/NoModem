@@ -37,10 +37,7 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Imain tests/candidates_test.c -o "$RUNNER_TEMP/candidates"
           "$RUNNER_TEMP/candidates"
-      - name: "USIM: scripted card and SEC1210 UART"
-        working-directory: components/usim
-        run: |
-          cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/usim_test.c usim.c -o "$RUNNER_TEMP/usim"
-          "$RUNNER_TEMP/usim"
-          cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/sec1210_test.c sec1210.c usim.c -o "$RUNNER_TEMP/sec1210"
-          "$RUNNER_TEMP/sec1210"
+      - name: "USIM: card, SEC1210, PC/SC and ESP32-S3 probes"
+        run: scripts/test_usim.sh
+      - name: "USIM: address and undefined behavior sanitizers"
+        run: CC=clang scripts/test_usim.sh sanitize

@@ -31,7 +31,8 @@ static int read_bytes(void *ctx, uint8_t *dst, size_t len)
 		dst += n;
 		len -= n;
 	}
-	return 0;
+	/* The final byte may be delivered at or after the deadline. */
+	return xTaskGetTickCount() - start < budget ? 0 : -ETIMEDOUT;
 }
 
 static int probe(int tx, int rx, int rst)
@@ -53,7 +54,8 @@ static int probe(int tx, int rx, int rst)
 	    uart_set_pin(UART_NUM_1, tx, rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) != ESP_OK ||
 	    gpio_set_level(rst, 1) != ESP_OK || gpio_config(&reset) != ESP_OK) goto done;
 	vTaskDelay(pdMS_TO_TICKS(100));
-	if (uart_flush_input(UART_NUM_1) != ESP_OK || gpio_set_level(rst, 0) != ESP_OK) goto done;
+	if (uart_flush_input(UART_NUM_1) != ESP_OK) goto done;
+	if (gpio_set_level(rst, 0) != ESP_OK) goto hold;
 	vTaskDelay(pdMS_TO_TICKS(100));
 
 	TickType_t start = xTaskGetTickCount();
@@ -61,9 +63,11 @@ static int probe(int tx, int rx, int rst)
 	char imsi[16];
 	rc = sec1210_read_imsi(&io, imsi);
 	for (size_t i = 0; i < sizeof(imsi); i++) ((volatile char *)imsi)[i] = 0;
-	gpio_set_level(rst, 1); /* Hold the reader in reset, including after a timeout. */
+hold:
+	/* Try both cleanup steps while preserving any earlier card error. */
+	if (gpio_set_level(rst, 1) != ESP_OK && !rc) rc = -EIO;
 done:
-	uart_driver_delete(UART_NUM_1);
+	if (uart_driver_delete(UART_NUM_1) != ESP_OK && !rc) rc = -EIO;
 	return rc;
 }
 
