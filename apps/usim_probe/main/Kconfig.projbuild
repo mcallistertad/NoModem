@@ -1,0 +1,16 @@
+menu "Hardware SIM probe"
+    config USIM_TX_GPIO
+        int "ESP32-S3 UART1 TX GPIO to reader RX"
+        range -1 48
+        default -1
+
+    config USIM_RX_GPIO
+        int "ESP32-S3 UART1 RX GPIO from reader TX"
+        range -1 48
+        default -1
+
+    config USIM_RST_GPIO
+        int "GPIO to Smart Card 2 Click RST (active high)"
+        range -1 48
+        default -1
+endmenu

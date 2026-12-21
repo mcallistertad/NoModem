@@ -1,4 +1,4 @@
-# Checks every pull request (and main): the three apps build with ESP-IDF 6.1.1, and the host tests pass.
+# Checks every pull request (and main): the apps build with ESP-IDF 6.1.1, and the host tests pass.
 # cell_scan's build also runs no_tx.cmake, so a receive-only scanner that links transmit code fails here.
 # No lab builds, nothing from private/, no secrets: read-only.
 name: ci
@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [cell_scan, lte_sockets, mhz20]
+        app: [cell_scan, lte_sockets, mhz20, usim_probe]
     steps:
       - uses: actions/checkout@v4
       - name: "Build apps/${{ matrix.app }} (esp32s3)"
@@ -37,3 +37,10 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Imain tests/candidates_test.c -o "$RUNNER_TEMP/candidates"
           "$RUNNER_TEMP/candidates"
+      - name: "USIM: scripted card and SEC1210 UART"
+        working-directory: components/usim
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/usim_test.c usim.c -o "$RUNNER_TEMP/usim"
+          "$RUNNER_TEMP/usim"
+          cc -std=c11 -Wall -Wextra -Werror -Iinclude tests/sec1210_test.c sec1210.c usim.c -o "$RUNNER_TEMP/sec1210"
+          "$RUNNER_TEMP/sec1210"

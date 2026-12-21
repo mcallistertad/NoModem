@@ -39,6 +39,9 @@ one we test with) or [Onomondo](https://onomondo.com). No modem, no SIM card, no
 The board alone already runs the **cell scanner**, which only listens. Connecting transmits on licensed
 frequencies: test lab only ([see below](#connect-to-a-real-network-lab)).
 
+**Physical SIM development.** The [standalone USIM probe](docs/hard-sim.md) checks whether a physical
+card's identity is readable, with the radio off. The LTE apps still use SoftSIM.
+
 ```
 lte> scan 1
    MHz   band  PCI  type  width   ports  signal (dB, relative)  SNR (dB)  details
