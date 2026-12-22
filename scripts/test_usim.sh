@@ -33,6 +33,7 @@ run_test() {
 }
 run_test usim components/usim/usim.c
 run_test sec1210 components/usim/sec1210.c components/usim/usim.c
+run_test tpdu components/usim/usim.c
 run_test pcsc components/usim/usim.c
 run_test esp_probe
 
@@ -46,7 +47,7 @@ grep -q 'USIM reader needs UART1' "$out/console.log" || { cat "$out/console.log"
 
 if [[ $mode == coverage ]]; then
     "$profdata" merge -sparse "$out"/*.profraw -o "$out/tests.profdata"
-    objects=("$out/usim" -object "$out/sec1210" -object "$out/pcsc" -object "$out/esp_probe"
+    objects=("$out/usim" -object "$out/sec1210" -object "$out/tpdu" -object "$out/pcsc" -object "$out/esp_probe"
         -instr-profile="$out/tests.profdata")
     core=(components/usim/usim.c components/usim/sec1210.c)
     all=("${core[@]}" scripts/usim_probe.c apps/usim_probe/main/main.c)

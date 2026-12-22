@@ -10,29 +10,54 @@
 #include "sdkconfig.h"
 #include "sec1210.h"
 
+struct deadline {
+	TickType_t start, budget;
+};
+
+static TickType_t remaining(const struct deadline *d)
+{
+	TickType_t elapsed = xTaskGetTickCount() - d->start;
+	return elapsed < d->budget ? d->budget - elapsed : 0;
+}
+
+static void begin_cleanup(void *ctx)
+{
+	/* Leave time to send power-off and read its reply even after a timeout. */
+	struct deadline *d = ctx;
+	d->start = xTaskGetTickCount();
+	d->budget = pdMS_TO_TICKS(250);
+}
+
 static int send_bytes(void *ctx, const uint8_t *src, size_t len)
 {
-	(void)ctx;
-	return uart_write_bytes(UART_NUM_1, src, len) == (int)len ? 0 : -EIO;
+	/* No TX ring buffer. Fill the available FIFO, then wait for the wire to
+	 * go idle so even the last power-off byte leaves before reset. */
+	while (len) {
+		if (!remaining(ctx)) return -ETIMEDOUT;
+		int n = uart_tx_chars(UART_NUM_1, (const char *)src, (uint32_t)len);
+		esp_err_t rc = uart_wait_tx_done(UART_NUM_1, remaining(ctx));
+		if (n <= 0 || (size_t)n > len) return -EIO;
+		if (rc != ESP_OK) return rc == ESP_ERR_TIMEOUT ? -ETIMEDOUT : -EIO;
+		src += n;
+		len -= n;
+	}
+	return remaining(ctx) ? 0 : -ETIMEDOUT;
 }
 
 static int read_bytes(void *ctx, uint8_t *dst, size_t len)
 {
-	/* One budget for the whole probe, including time extensions. */
-	const TickType_t start = *(const TickType_t *)ctx;
-	const TickType_t budget = pdMS_TO_TICKS(5000);
 	while (len) {
-		TickType_t elapsed = xTaskGetTickCount() - start;
-		if (elapsed >= budget) return -ETIMEDOUT;
+		TickType_t wait = remaining(ctx);
+		if (!wait) return -ETIMEDOUT;
 		/* The driver can restart its timeout on each partial receive. */
-		int n = uart_read_bytes(UART_NUM_1, dst, 1, budget - elapsed);
-		if (n < 0) return -EIO;
+		int n = uart_read_bytes(UART_NUM_1, dst, 1, wait);
 		if (!n) return -ETIMEDOUT;
-		dst += n;
-		len -= n;
+		if (n != 1) return -EIO;
+		dst++;
+		len--;
 	}
 	/* The final byte may be delivered at or after the deadline. */
-	return xTaskGetTickCount() - start < budget ? 0 : -ETIMEDOUT;
+	return remaining(ctx) ? 0 : -ETIMEDOUT;
 }
 
 static int probe(int tx, int rx, int rst)
@@ -58,8 +83,10 @@ static int probe(int tx, int rx, int rst)
 	if (gpio_set_level(rst, 0) != ESP_OK) goto hold;
 	vTaskDelay(pdMS_TO_TICKS(100));
 
-	TickType_t start = xTaskGetTickCount();
-	const struct sec1210_io io = {.ctx = &start, .write = send_bytes, .read = read_bytes};
+	struct deadline timer = {.start = xTaskGetTickCount(), .budget = pdMS_TO_TICKS(5000)};
+	const struct sec1210_io io = {
+		.ctx = &timer, .write = send_bytes, .read = read_bytes, .begin_cleanup = begin_cleanup,
+	};
 	char imsi[16];
 	rc = sec1210_read_imsi(&io, imsi);
 	for (size_t i = 0; i < sizeof(imsi); i++) ((volatile char *)imsi)[i] = 0;
@@ -79,7 +106,7 @@ void app_main(void)
 	case -EACCES: puts("USIM access restricted. No PIN attempted."); break;
 	case -ENOENT: puts("USIM application or identity file unavailable."); break;
 	case -ENODEV: puts("Card missing or changed."); break;
-	case -ENOTSUP: puts("Unsupported card protocol or reader mode. T=0 required."); break;
+	case -ENOTSUP: puts("Unsupported card or reader mode. A 1.8 V T=0 card is required."); break;
 	case -EBADMSG: puts("Malformed card or reader response."); break;
 	case -ETIMEDOUT: puts("Reader timeout."); break;
 	default: puts("USIM probe failed."); break;

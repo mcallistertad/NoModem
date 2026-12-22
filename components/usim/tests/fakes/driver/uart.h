@@ -15,6 +15,7 @@ int uart_driver_install(int uart, int rx, int tx, int queue_size, void *queue, i
 int uart_param_config(int uart, const uart_config_t *cfg);
 int uart_set_pin(int uart, int tx, int rx, int rts, int cts);
 int uart_flush_input(int uart);
-int uart_write_bytes(int uart, const void *src, size_t len);
+int uart_tx_chars(int uart, const char *src, uint32_t len);
+esp_err_t uart_wait_tx_done(int uart, uint32_t ticks);
 int uart_read_bytes(int uart, void *dst, uint32_t len, TickType_t wait);
 int uart_driver_delete(int uart);

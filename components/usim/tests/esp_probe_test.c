@@ -15,10 +15,18 @@ enum stage {
 	install = 1, configure, pins, assert_reset, output, delay_high, flush, release_reset,
 	delay_low, card, hold_reset, uninstall, done,
 };
+struct transfer {
+	TickType_t start, budget, drain_ticks, byte_ticks;
+	unsigned len, sent, fifo;
+	int writes, drains, bad_write, bad_count, reads, second_read;
+	esp_err_t drain_result;
+};
 static struct fixture {
 	enum stage next, fail;
-	TickType_t now, start, write_ticks, byte_ticks;
-	int tx, rx, rst, result, written, reads, second_read;
+	TickType_t now;
+	int tx, rx, rst, result;
+	struct transfer request, off, *active;
+	uint8_t frame[273]; /* 260-byte command and 13 bytes of UART framing */
 	char line[96];
 } sim;
 
@@ -27,7 +35,10 @@ static void init(void)
 	/* With the two 100ms delays the tick counter wraps during the first read. */
 	sim = (struct fixture){.next = install, .now = UINT32_MAX - 21,
 			       .tx = CONFIG_USIM_TX_GPIO, .rx = CONFIG_USIM_RX_GPIO, .rst = CONFIG_USIM_RST_GPIO,
-			       .byte_ticks = 10, .written = 3, .second_read = 1};
+			       .request = {.budget = 500, .len = sizeof(sim.frame), .fifo = 128,
+					   .byte_ticks = 10, .second_read = 1},
+			       .off = {.budget = 25, .len = 13, .fifo = 128, .byte_ticks = 1, .second_read = 1}};
+	for (size_t i = 0; i < sizeof(sim.frame); i++) sim.frame[i] = (uint8_t)i;
 }
 
 static int step(enum stage stage)
@@ -65,6 +76,7 @@ int gpio_set_level(int pin, uint32_t level)
 {
 	assert(pin == sim.rst && level <= 1);
 	if (!level) return step(release_reset);
+	if (sim.active) assert(sim.active == &sim.off && sim.off.writes && sim.off.writes == sim.off.drains);
 	return step(sim.next == hold_reset ? hold_reset : assert_reset);
 }
 
@@ -95,20 +107,35 @@ int uart_driver_delete(int uart)
 	return step(uninstall);
 }
 
-int uart_write_bytes(int uart, const void *src, size_t len)
+int uart_tx_chars(int uart, const char *src, uint32_t len)
 {
-	assert(uart == UART_NUM_1 && len == 3 && !memcmp(src, "cmd", 3));
-	sim.now += sim.write_ticks;
-	return sim.written;
+	struct transfer *p = sim.active;
+	assert(uart == UART_NUM_1 && p->writes == p->drains && sim.now - p->start < p->budget);
+	assert(len && len == p->len - p->sent && !memcmp(src, sim.frame + p->sent, len));
+	if (++p->writes == p->bad_write) return p->bad_count;
+	unsigned n = len < p->fifo ? len : p->fifo;
+	p->sent += n;
+	return (int)n;
+}
+
+esp_err_t uart_wait_tx_done(int uart, uint32_t ticks)
+{
+	struct transfer *p = sim.active;
+	assert(uart == UART_NUM_1 && ++p->drains == p->writes);
+	assert(ticks && ticks == p->budget - (sim.now - p->start));
+	sim.now += p->drain_result == ESP_ERR_TIMEOUT ? ticks : p->drain_ticks;
+	return p->drain_result;
 }
 
 int uart_read_bytes(int uart, void *dst, uint32_t len, TickType_t wait)
 {
-	TickType_t elapsed = sim.now - sim.start;
-	assert(uart == UART_NUM_1 && len == 1 && elapsed < 500 && wait == 500 - elapsed);
-	if (++sim.reads == 2 && sim.second_read != 1) return sim.second_read;
-	sim.now += sim.byte_ticks;
-	*(uint8_t *)dst = (uint8_t)sim.reads;
+	struct transfer *p = sim.active;
+	TickType_t elapsed = sim.now - p->start;
+	assert(p->sent == p->len && p->writes == p->drains);
+	assert(uart == UART_NUM_1 && len == 1 && elapsed < p->budget && wait == p->budget - elapsed);
+	if (++p->reads == 2 && p->second_read != 1) return p->second_read;
+	sim.now += p->byte_ticks;
+	*(uint8_t *)dst = (uint8_t)p->reads;
 	return 1;
 }
 
@@ -116,14 +143,21 @@ int sec1210_read_imsi(const struct sec1210_io *io, char imsi[16])
 {
 	step(card);
 	memcpy(imsi, "001010123456789", 16);
-	if (sim.result) return sim.result;
-	sim.start = sim.now;
+	sim.active = &sim.request;
+	sim.request.start = sim.now;
 	uint8_t buf[4] = {0};
-	int rc = io->write(io->ctx, (const uint8_t *)"cmd", 3);
+	int rc = sim.result;
+	if (!rc) rc = io->write(io->ctx, sim.frame, sim.request.len);
 	if (!rc) rc = io->read(io->ctx, buf, 3);
 	if (!rc) rc = io->read(io->ctx, buf + 3, 1);
 	if (!rc) assert(!memcmp(buf, (uint8_t[]){1, 2, 3, 4}, 4));
-	return rc;
+	assert(sim.request.writes == sim.request.drains && io->begin_cleanup);
+	sim.active = &sim.off;
+	sim.off.start = sim.now;
+	io->begin_cleanup(io->ctx);
+	int off = io->write(io->ctx, sim.frame, sim.off.len);
+	if (!off) off = io->read(io->ctx, buf, 2);
+	return rc ? rc : off;
 }
 
 static int capture_line(const char *line)
@@ -171,46 +205,96 @@ static void test_setup(void)
 
 static void test_io(void)
 {
-	for (int n = -1; n < 3; n++) {
+	init();
+	sim.off.fifo = 5;
+	check(0);
+	assert(sim.request.writes == 3 && sim.off.writes == 3);
+	/* No progress, UART failure or an invalid byte count after a partial write. */
+	const int counts[] = {0, -1, 300};
+	for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
 		init();
-		sim.written = n;
+		sim.request.bad_write = 2;
+		sim.request.bad_count = counts[i];
 		check(-EIO);
-		assert(!sim.reads);
+		assert(sim.request.writes == 2 && !sim.request.reads && sim.off.reads == 2);
 	}
-	for (int n = -1; n <= 0; n++) {
+	for (int n = -1; n <= 2; n++) {
+		if (n == 1) continue;
 		init();
-		sim.second_read = n;
+		sim.request.second_read = n;
 		check(n ? -EIO : -ETIMEDOUT);
-		assert(sim.reads == 2);
+		assert(sim.request.reads == 2);
 	}
 	init();
-	sim.write_ticks = 500;
+	sim.request.drain_ticks = 500;
 	check(-ETIMEDOUT);
-	assert(!sim.reads);
+	assert(sim.request.writes == 1 && !sim.request.reads && sim.off.reads == 2);
 	init();
-	sim.byte_ticks = 250;
+	sim.request.len = 13;
+	sim.request.drain_ticks = 500;
 	check(-ETIMEDOUT);
-	assert(sim.reads == 2);
+	assert(!sim.request.reads && sim.off.reads == 2);
+	init();
+	sim.request.byte_ticks = 250;
+	check(-ETIMEDOUT);
+	assert(sim.request.reads == 2 && sim.off.reads == 2);
 	/* Two read calls share the deadline. The last byte must arrive before it. */
 	for (unsigned at = 499; at <= 500; at++) {
 		init();
-		sim.write_ticks = at - 40;
+		sim.request.len = 13;
+		sim.request.drain_ticks = at - 40;
 		check(at == 499 ? 0 : -ETIMEDOUT);
-		assert(sim.reads == 4);
+		assert(sim.request.reads == 4 && sim.off.reads == 2);
 	}
+}
+
+static void test_cleanup(void)
+{
+	init();
+	sim.off.bad_write = 1;
+	check(-EIO);
+	assert(!sim.off.reads);
+	for (unsigned at = 24; at <= 25; at++) {
+		init();
+		/* Tick counter wraps during power-off. */
+		sim.now -= 40;
+		sim.off.drain_ticks = at - 2;
+		check(at == 24 ? 0 : -ETIMEDOUT);
+		assert(sim.off.reads == 2);
+	}
+	const esp_err_t errors[] = {ESP_FAIL, ESP_ERR_TIMEOUT};
+	for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); i++) {
+		int expected = errors[i] == ESP_FAIL ? -EIO : -ETIMEDOUT;
+		init();
+		sim.request.drain_result = errors[i];
+		check(expected);
+		assert(!sim.request.reads && sim.off.reads == 2);
+		init();
+		sim.off.drain_result = errors[i];
+		check(expected);
+		assert(!sim.off.reads);
+		init();
+		sim.off.second_read = errors[i] == ESP_FAIL ? -1 : 0;
+		check(expected);
+	}
+	init();
+	sim.result = -EACCES;
+	sim.off.drain_result = ESP_ERR_TIMEOUT;
+	check(-EACCES);
 }
 
 int main(void)
 {
 	test_setup();
 	test_io();
+	test_cleanup();
 	const struct { int result; const char *line; } messages[] = {
 		{0, "USIM identity read OK."},
 		{-EINVAL, "Set three distinct GPIOs in menuconfig under Hardware SIM probe."},
 		{-EACCES, "USIM access restricted. No PIN attempted."},
 		{-ENOENT, "USIM application or identity file unavailable."},
 		{-ENODEV, "Card missing or changed."},
-		{-ENOTSUP, "Unsupported card protocol or reader mode. T=0 required."},
+		{-ENOTSUP, "Unsupported card or reader mode. A 1.8 V T=0 card is required."},
 		{-EBADMSG, "Malformed card or reader response."},
 		{-ETIMEDOUT, "Reader timeout."},
 		{-EIO, "USIM probe failed."},

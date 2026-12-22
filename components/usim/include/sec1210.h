@@ -11,6 +11,9 @@ struct sec1210_io {
 	void *ctx;
 	int (*write)(void *ctx, const uint8_t *src, size_t len);
 	int (*read)(void *ctx, uint8_t *dst, size_t len);
+	/* Optional. Start a separate bounded I/O budget for the power-off attempt,
+	 * even if the operation exhausted its own deadline. */
+	void (*begin_cleanup)(void *ctx);
 };
 
 /* Single-slot SEC1210-URT, 1.8 V, active T=0 only. Start with a freshly reset
