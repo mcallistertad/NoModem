@@ -35,6 +35,13 @@ A failed step just ends that try; the next try starts at once (with a pause afte
 
 ## Why the limits
 
+- **Half-duplex radio.** The ESP32-S3 switches off reception when it transmits.
+  The LTE capability message now reports this for the Band 1 and Band 7 builds.
+  The host test checks the encoded message. The lab still needs to verify network
+  scheduling, the guard time before transmission and packet loss with this change.
+  Earlier connection results predate the change. See
+  [TS 36.331, UE-EUTRA-Capability](https://www.etsi.org/deliver/etsi_ts/136300_136399/136331/08.16.00_60/ts_136331v081600p.pdf#page=171)
+  and [TS 36.211 §6.2.5](https://www.etsi.org/deliver/etsi_ts/136200_136299/136211/08.09.00_60/ts_136211v080900p.pdf#page=50).
 - **One cell only:** some tables are precomputed for one cell's settings, to save time and memory on the chip.
 - **Slow uplink:** each packet usually needs a new request for an uplink slot.
 - **Short links:** long links are not supported yet (keeping a link alive needs periodic duties this code

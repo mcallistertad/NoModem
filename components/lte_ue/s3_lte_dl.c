@@ -742,7 +742,9 @@ int s3_lte_ue_eutra_capability(unsigned band, uint8_t *out, size_t capacity)
 	write_bits(out, &pos, 0, 2);	/* phyLayerParameters: no antenna selection, no UE-RS */
 	write_bits(out, &pos, 0, 6);	/* rf: one band */
 	write_bits(out, &pos, band - 1U, 6);
-	write_bits(out, &pos, 0, 1);	/* halfDuplex FALSE */
+	/* The S3 shares its radio between RX and TX (esp_sdr_tx_front_end).
+	 * Signal this constraint for the FDD band even on a lightly loaded cell. */
+	write_bits(out, &pos, 1, 1);	/* halfDuplex TRUE */
 	write_bits(out, &pos, 0, 6);	/* meas: one band */
 	write_bits(out, &pos, 0, 1);	/* no interRAT-BandList */
 	write_bits(out, &pos, 0, 6);	/* one interFreqBandList entry */

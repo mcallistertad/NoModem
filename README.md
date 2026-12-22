@@ -150,9 +150,11 @@ More in [How it works](docs/how-it-works.md).
 
 ## What it does today
 
-**Proven on the board:** 24 of 24 runs in the latest test signed in with the SoftSIM, got an IP address from the
+**Upstream lab baseline:** 24 of 24 runs signed in with the SoftSIM, got an IP address from the
 operator and exchanged DNS, UDP and TCP traffic through its network (the data shows up on the SIM's account).
 The radio side is always a lab cell connected to the operator's core network, never a public tower.
+Those runs predate this branch's [half-duplex capability correction](docs/how-it-works.md#why-the-limits).
+The new encoding has host tests. Scheduling and radio turnaround still need a lab test.
 
 | Connecting (SoftSIM) | Just the board |
 |---|---|

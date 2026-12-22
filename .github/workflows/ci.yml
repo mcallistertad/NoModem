@@ -37,6 +37,11 @@ jobs:
         run: |
           cc -std=c11 -Wall -Wextra -Imain tests/candidates_test.c -o "$RUNNER_TEMP/candidates"
           "$RUNNER_TEMP/candidates"
+      - name: "LTE: check half-duplex capability encoding offline"
+        working-directory: components/lte_ue
+        run: |
+          cc -std=c11 -Wall -Wextra -I. tests/capability_test.c s3_lte_dl.c -o "$RUNNER_TEMP/capability"
+          "$RUNNER_TEMP/capability"
       - name: "USIM: card, SEC1210, PC/SC and ESP32-S3 probes"
         run: scripts/test_usim.sh
       - name: "USIM: address and undefined behavior sanitizers"

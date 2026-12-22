@@ -238,7 +238,7 @@ enum s3_lte_rrc_ul_message {
 /* ReconfigurationComplete, SecurityModeComplete or SecurityModeFailure (r8, two octets). */
 int s3_lte_rrc_ul_simple(uint8_t message, uint8_t transaction, uint8_t *out, size_t capacity);
 
-/* Minimal Release 8 UE-EUTRA-Capability: category 1, FDD band `band`, no ROHC, FGIs 0, no other RAT. */
+/* Minimal Release 8 UE-EUTRA-Capability: category 1, half-duplex FDD band `band`, no ROHC or other RAT. */
 int s3_lte_ue_eutra_capability(unsigned band, uint8_t *out, size_t capacity);
 
 /* UECapabilityInformation-r8 with an E-UTRA container (eutra) or an empty list. */
