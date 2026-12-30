@@ -22,7 +22,11 @@ static unsigned bits(const uint8_t *b, int size, int *pos, int count, bool *bad)
 static int digits(const uint8_t *b, int size, int *pos, int n, bool *bad)
 {
 	int v = 0;
-	for (int i = 0; i < n; i++) v = 10 * v + (int)bits(b, size, pos, 4, bad);
+	for (int i = 0; i < n; i++) {
+		const int digit = (int)bits(b, size, pos, 4, bad);
+		if (digit > 9) *bad = true;
+		v = 10 * v + digit;
+	}
 	return v;
 }
 
@@ -37,7 +41,8 @@ int sib1_cell(const uint8_t *b, int size, struct sib1_info *out)
 	out->nplmn = (int)bits(b, size, &pos, 3, &bad) + 1;
 	if (out->nplmn > 6) return -1; /* PLMN-IdentityList: 1..6 */
 	for (int i = 0, mcc = -1; i < out->nplmn; i++) {
-		if (bits(b, size, &pos, 1, &bad)) mcc = digits(b, size, &pos, 3, &bad); /* absent: the previous one */
+		if (bits(b, size, &pos, 1, &bad)) mcc = digits(b, size, &pos, 3, &bad);
+		else if (i == 0) return -1; /* Only subsequent PLMNs can inherit the previous MCC. */
 		const int n = (int)bits(b, size, &pos, 1, &bad) + 2;
 		out->plmn[i].mcc = mcc;
 		out->plmn[i].mnc = digits(b, size, &pos, n, &bad);

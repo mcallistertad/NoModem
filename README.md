@@ -130,6 +130,7 @@ More in [How it works](docs/how-it-works.md).
 
 **Using an original ESP32-WROOM-32D?** The experimental [host scanner](docs/esp32-scan.md)
 uses ESP-SDR for reception and a computer to find LTE and 5G NR synchronization signals.
+For LTE, `--details` can also read channel bandwidth and broadcast network codes.
 Read the lab and calibration notes before powering up the receiver.
 
 The **onboard ESP32-S3 cell scanner** shows the 4G and 5G cells around you. It needs only a USB cable.

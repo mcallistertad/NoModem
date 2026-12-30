@@ -14,9 +14,11 @@ from statistics import median
 import numpy as np
 
 if __package__:
+    from . import broadcast
     from .detect import detect
     from .receiver import CHECK_RATE, RATE, SAMPLES, connect
 else:
+    import broadcast
     from detect import detect
     from receiver import CHECK_RATE, RATE, SAMPLES, connect
 
@@ -59,6 +61,19 @@ def recording(stream, rate):
         yield np.frombuffer(data, np.int8).astype(np.float32).view(np.complex64)
 
 
+def continuous_recording(stream, rate):
+    """Only for explicitly gapless files. One ms of look-ahead for each start."""
+    size = 2 * (rate // 1000)
+    current = stream.read(size)
+    while current:
+        following = stream.read(size)
+        if (len(current) + len(following)) % 2:
+            raise ValueError("IQ8 file ends with an incomplete I,Q pair")
+        if len(current) == size:
+            yield np.frombuffer(current + following, np.int8).astype(np.float32).view(np.complex64)
+        current = following
+
+
 def live_bursts(rx, rate, count):
     # Overlap one UART transfer with the Mac's DSP work. No unbounded queue
     # and only one owner of the serial port, including during interruption.
@@ -71,9 +86,11 @@ def live_bursts(rx, rate, count):
             yield iq
 
 
-def analyze(bursts, center, offsets, rate, progress=False, detector=detect):
+def analyze(bursts, center, offsets, rate, progress=False, detector=detect, *,
+            details=False, timing=None, continuous=False):
     """Count one hit per cell per burst and distinguish single observations."""
     observations = {}
+    blocks = {}
     count = 0
     peak = 0.
     levels = []
@@ -86,9 +103,15 @@ def analyze(bursts, center, offsets, rate, progress=False, detector=detect):
         samples += len(iq)
         diag = {}
         hits = detector(iq, rate, offsets_hz=offsets, diagnostics=diag)
+        if timing:
+            timing.update(hits, rate)
         peak = max(peak, diag["best_pss"])
         seen = set()
         for hit in hits:
+            # A subframe inside overlapping replay windows belongs only to
+            # the window containing its start (allow 1 us of timing error).
+            if continuous and not 0 <= broadcast.frame_start(hit, rate) + rate/1e6 < rate/1000:
+                continue
             carrier = round(center * 1_000_000) + int(hit["offset_hz"])
             key = (carrier, hit["pci"], hit["layout"], hit["cp"], hit["inverted"])
             if key in seen:
@@ -96,6 +119,9 @@ def analyze(bursts, center, offsets, rate, progress=False, detector=detect):
             seen.add(key)
             bucket = observations.setdefault(key, [])
             bucket.append(hit)
+            if details:
+                info = blocks.setdefault(key, broadcast.Details())
+                info.observe(iq, rate, hit)
             if progress and len(bucket) == 2:
                 print(f"  {carrier/1e6:.3f} MHz  PCI {hit['pci']}  {hit['layout']}  "
                       "matched in two bursts", file=sys.stderr, flush=True)
@@ -108,18 +134,37 @@ def analyze(bursts, center, offsets, rate, progress=False, detector=detect):
                           cfo_hz=round(median(h["cfo_hz"] for h in hits)),
                           pss=round(max(h["pss"] for h in hits), 3),
                           sss=round(max(h["sss"] for h in hits), 3)))
+        if details:
+            found[-1].update(blocks[hz, pci, layout, cp, inverted].fields())
     return dict(center_mhz=center, rate=rate, bursts=count, rms=round(median(levels), 2),
                 clipped_pct=round(100 * clipped / samples, 2), best_pss=round(peak, 3),
                 cells=found)
 
 
-def measure(rx, center, offsets, rate, count, detector):
+def measure(rx, center, offsets, rate, count, detector, details=False):
     rx.tune(center)
     before = rx.retries
-    with closing(live_bursts(rx, rate, count)) as frames:
-        result = analyze(frames, center, offsets, rate, progress=True, detector=detector)
+    timing = broadcast.CaptureTiming(center) if details else None
+    captures = timing.bursts(rx, count, rate) if timing else live_bursts(rx, rate, count)
+    with closing(captures) as frames:
+        result = analyze(frames, center, offsets, rate, progress=True, detector=detector,
+                         details=details, timing=timing)
     result["retries"] = rx.retries - before
     return result
+
+
+def read_details(rx, stats, count):
+    """Recenter repeated sweep matches so the control channels fit in the passband."""
+    for mhz in sorted({c["mhz"] for c in stats["cells"] if c["repeated"]}):
+        center, offsets = next(plan(None, mhz, 0))
+        print(f"Reading LTE broadcasts at {mhz:.3f} MHz", file=sys.stderr, flush=True)
+        detail = measure(rx, center, offsets, RATE, count, detect, details=True)
+        stats["retries"] += detail["retries"]
+        stats["detail_bursts"] = stats.get("detail_bursts", 0) + detail["bursts"]
+        for cell in stats["cells"]:
+            for other in detail["cells"]:
+                if all(other[k] == cell[k] for k in ("mhz", "pci", "layout", "cp", "inverted")):
+                    cell.update({k: other[k] for k in ("mib", "sib1") if k in other})
 
 
 def recheck(rx, stats, detector, count=96):
@@ -150,14 +195,25 @@ def main(argv=None):
     parser.add_argument("--scs", type=int, choices=[15, 30], help="NR subcarrier spacing in kHz (default 15)")
     parser.add_argument("--span", type=float, default=0, help="total LTE search width in MHz (0 to 10)")
     parser.add_argument("--rate", type=int, default=RATE, help="sample rate in Hz (live 16000000 or 40000000)")
-    parser.add_argument("--bursts", type=int, help="live bursts per tune (LTE 24, NR or 40 MS/s 96)")
+    parser.add_argument("--bursts", type=int, help="live bursts per tune (LTE sweep 24, focused details, NR or 40 MS/s 96)")
     parser.add_argument("--gain", type=int, help="manual receiver gain index (default AGC)")
+    parser.add_argument("--details", action="store_true", help="decode LTE MIB and SIB1 on the host")
+    parser.add_argument("--continuous", action="store_true",
+                        help="input is one gapless LTE recording, never separate hardware bursts")
     parser.add_argument("--verify", action="store_true",
                         help="recheck repeated live matches at 40 MS/s")
     parser.add_argument("--verify-bursts", type=int, help="bursts per recheck (LTE 96, NR 480)")
     parser.add_argument("--baud", type=int, choices=[1_000_000, 2_000_000], default=2_000_000)
     parser.add_argument("--json", action="store_true", help="one JSON record per tune")
     args = parser.parse_args(argv)
+    if args.continuous and not (args.input and args.details):
+        parser.error("--continuous requires --input and --details")
+    if args.details and (args.nr or args.rate < RATE or (args.port and args.rate != RATE)):
+        parser.error("--details requires LTE at 16 MS/s live or at least 16 MS/s for replay")
+    if args.details and args.rate == CHECK_RATE and not args.continuous:
+        parser.error("40 MS/s snapshots are too short for --details. Use --continuous only for gapless files.")
+    if args.details and not broadcast.HELPER.is_file():
+        parser.error("Build the host decoder with sh scripts/esp32_scan/native/build.sh")
     if args.port is not None and not args.port.strip():
         parser.error("Provide the receiver's serial port")
     if args.input and args.band:
@@ -182,8 +238,9 @@ def main(argv=None):
     if args.scs and (not args.nr or (args.band and args.scs != 15)):
         parser.error("30 kHz spacing requires --nr --mhz")
     scs = args.scs or 15
+    focused = args.details and not (args.band or args.span)
     if args.bursts is None:
-        args.bursts = 96 if args.nr or args.rate == CHECK_RATE else 24
+        args.bursts = 96 if args.nr or args.rate == CHECK_RATE or focused else 24
     minimum = 2_880_000 * (scs // 15) if args.nr else 1_920_000
     if args.bursts < 1 or not minimum <= args.rate <= 80_000_000 or args.rate % 5000:
         parser.error(f"Use positive bursts and a sample rate of {minimum}–80000000 Hz in steps of 5000")
@@ -207,14 +264,17 @@ def main(argv=None):
         for center, offsets in plan(args.band, args.mhz, args.span, rx is None, points):
             if rx is not None:
                 print(f"{radio} at {center} MHz, {args.bursts} bursts", file=sys.stderr, flush=True)
-                stats = measure(rx, center, offsets, args.rate, args.bursts, detector)
+                stats = measure(rx, center, offsets, args.rate, args.bursts, detector, details=focused)
+                if args.details and not focused:
+                    read_details(rx, stats, 96)
                 if args.verify:
                     recheck(rx, stats, detector, args.verify_bursts)
                     verified += sum(c.get("check_hits", 0) >= 2 for c in stats["cells"])
             else:
                 with args.input.open("rb") as stream:
-                    stats = analyze(recording(stream, args.rate), center, offsets, args.rate,
-                                    detector=detector)
+                    source_iq = continuous_recording if args.continuous else recording
+                    stats = analyze(source_iq(stream, args.rate), center, offsets, args.rate,
+                                    detector=detector, details=args.details, continuous=args.continuous)
             stats.update(mode=mode, radio=radio)
             if args.nr:
                 stats["scs_khz"] = scs
@@ -233,6 +293,8 @@ def main(argv=None):
                         label += " (inconclusive)"
                 print(f"  {cell['mhz']:.3f} MHz  PCI {cell['pci']}  {cell['layout']}  "
                       f"{cell['hits']} hits  CFO {cell['cfo_hz']:+d} Hz  {label}", flush=True)
+                if args.details:
+                    print("    " + broadcast.describe(cell), flush=True)
     if not args.json:
         print(f"{total} repeated {radio} cell matches ({mode})")
         if args.verify:
