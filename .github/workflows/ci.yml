@@ -46,10 +46,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: "Tools: 32-bit C library, tshark (reads our messages, shares no code with us), Python's cryptography"
+      - name: "Tools: 32-bit C library, tshark, Python cryptography and NumPy"
         run: |
           sudo apt-get update
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc-multilib tshark python3-cryptography
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc-multilib tshark python3-cryptography python3-numpy
+      - name: "Original ESP32: offline LTE and NR synchronization and UART frames"
+        run: /usr/bin/python3 -m unittest discover -s scripts/esp32_scan
       - name: "cell_scan: overlapping FDD bands"
         working-directory: apps/cell_scan
         run: |
