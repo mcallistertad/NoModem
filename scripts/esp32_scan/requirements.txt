@@ -1,2 +1,0 @@
-numpy>=1.23
-pyserial>=3.5
