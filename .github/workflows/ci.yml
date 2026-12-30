@@ -1,5 +1,7 @@
-# Checks every pull request (and main): the apps build with ESP-IDF 6.1.1, and the host tests pass.
-# cell_scan's build also runs no_tx.cmake, so a receive-only scanner that links transmit code fails here.
+# Checks every pull request (and main): the apps build with ESP-IDF 6.1.1 (lte_sockets once per cell width), and the host tests pass.
+# The builds of cell_scan, nr_phone, umts_phone and umts_cell's hearing board also run no_tx.cmake: they fail here if transmit code is linked into them.
+# Two test scripts are not here, they need files that are not in the repository: components/common/nr/host/run.sh
+# (recordings) and components/tower/nr/host/run.sh (srsRAN's source and build).
 # No lab builds, nothing from private/, no secrets: read-only.
 name: ci
 on:
@@ -18,10 +20,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        app: [cell_scan, lte_sockets, mhz20, usim_probe]
+        app: [cell_scan, lte_sockets, cell_tower, nr_phone, nr_cell, umts_phone, umts_cell, usim_probe]
+        cell_20mhz: [""]
+        umts_part: [""]
+        include:
+          - app: lte_sockets
+            cell_20mhz: "1"
+          - app: umts_cell
+            umts_part: send
+          - app: umts_cell
+            umts_part: hear
+    env:
+      LTE_CELL_20MHZ: ${{ matrix.cell_20mhz }}
+      UMTS_CELL_PART: ${{ matrix.umts_part }}
     steps:
       - uses: actions/checkout@v4
-      - name: "Build apps/${{ matrix.app }} (esp32s3)"
+      - name: "Build apps/${{ matrix.app }} (esp32s3)${{ matrix.cell_20mhz && ', 20 MHz cells' }} ${{ matrix.umts_part }}"
         shell: bash
         run: |
           . "$IDF_PATH/export.sh"
@@ -29,20 +43,71 @@ jobs:
           idf.py -B build set-target esp32s3
           idf.py -B build build
   host-tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: "Tools: 32-bit C library, tshark (reads our messages, shares no code with us), Python's cryptography"
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc-multilib tshark python3-cryptography
+      - name: "cell_scan: overlapping FDD bands"
+        working-directory: apps/cell_scan
+        run: |
+          cc -std=c11 -Wall -Wextra -Imain tests/bands_test.c -o "$RUNNER_TEMP/bands"
+          "$RUNNER_TEMP/bands"
       - name: "cell_scan: candidate priority (scan_keep)"
         working-directory: apps/cell_scan
         run: |
-          cc -std=c11 -Wall -Wextra -Imain tests/candidates_test.c -o "$RUNNER_TEMP/candidates"
+          cc -std=c11 -Wall -Wextra -Imain -I../../components/common/esp_sdr/include tests/candidates_test.c -o "$RUNNER_TEMP/candidates"
           "$RUNNER_TEMP/candidates"
-      - name: "LTE: check half-duplex capability encoding offline"
-        working-directory: components/lte_ue
-        run: |
-          cc -std=c11 -Wall -Wextra -I. tests/capability_test.c s3_lte_dl.c -o "$RUNNER_TEMP/capability"
-          "$RUNNER_TEMP/capability"
+      - name: "cell_scan: FDD and TDD sync layouts"
+        run: sh apps/cell_scan/tests/sync_test.sh
       - name: "USIM: card, SEC1210, PC/SC and ESP32-S3 probes"
         run: scripts/test_usim.sh
       - name: "USIM: address and undefined behavior sanitizers"
         run: CC=clang scripts/test_usim.sh sanitize
+      - name: "lte_phy: any-cell PDCCH REG tables vs srsRAN (cell_regs)"
+        run: |
+          mkdir -p "$RUNNER_TEMP/sdk" && : > "$RUNNER_TEMP/sdk/sdkconfig.h"
+          cc -std=c11 -Wall -Wextra -Icomponents/common/lte_phy -Icomponents/common/lte_phy/include -I"$RUNNER_TEMP/sdk" \
+            scripts/test_cell_regs.c components/common/lte_phy/cell_regs.c -o "$RUNNER_TEMP/cell_regs"
+          "$RUNNER_TEMP/cell_regs"
+      - name: "lte_phy: four-port PBCH retry"
+        run: sh components/common/lte_phy/tests/pbch.sh -fsanitize=address,undefined -fno-sanitize-recover=all
+      - name: "lte20: PDSCH resource elements on odd PRB grids"
+        run: |
+          cc -std=c11 -Wall -Wextra -Icomponents/modem/lte20 scripts/test_lte20_grid.c -o "$RUNNER_TEMP/lte20_grid"
+          "$RUNNER_TEMP/lte20_grid"
+      - name: "esp_sdr: PLL settings"
+        run: |
+          cc -O2 -Wall -Wextra -Werror components/common/esp_sdr/host/pll_test.c -lm -o "$RUNNER_TEMP/pll"
+          "$RUNNER_TEMP/pll"
+      - name: "lte_sec: published test vectors"
+        run: sh components/common/lte_sec/host/build.sh run
+      - name: "4G cell: core, sign-in, whole connection"
+        run: sh components/tower/core/host/build.sh run
+      - name: "4G cell: internet through a PC"
+        run: sh components/tower/core/host/inet_test.sh
+      - name: "4G cell: signal processing, FFT, turbo decoder"
+        run: sh components/tower/enb/host/run.sh
+      - name: "Text messages: alphabets, long ones, copies, memory full"
+        run: sh components/common/sms/host/run.sh
+      - name: "4G phone: check half-duplex capability encoding offline"
+        working-directory: components/modem/lte_ue
+        run: |
+          cc -std=c11 -Wall -Wextra -I. host/capability_test.c s3_lte_dl.c -o "$RUNNER_TEMP/capability"
+          "$RUNNER_TEMP/capability"
+      - name: "4G phone: lost messages, no packet after a release"
+        run: sh components/modem/lte_ue/host/srb1_loss_test.sh
+      - name: "4G phone: simulation, 10 MHz"
+        run: sh components/modem/lte_ue/host/phone10_sim.sh
+      - name: "4G phone: simulation, 20 MHz"
+        run: sh components/modem/lte_ue/host/mhz20_sim.sh
+      - name: "5G: keys, messages, link, phone and cell"
+        run: sh components/common/nr_l3/host/run.sh
+      - name: "5G phone: access and sign-in against the cell's code"
+        run: sh components/modem/nr_ue/host/run.sh
+      - name: "3G: cipher, messages, link, phone and cell"
+        run: sh components/common/umts/host/run.sh
+      - name: "3G cell and phone: the apps over a made-up cable"
+        run: sh components/tower/umts/host/run.sh

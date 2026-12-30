@@ -1,359 +1,265 @@
 <div align="center">
 
-# NoModem: LTE on a $5 ESP32-S3
+# NoModem: 4G and 5G on a $5 ESP32-S3
 
-**No modem chip. No SIM card. A real mobile network and real data.**
+### Need 4G in your project? Add a library, not a modem.
+
+No modem chip. No SIM card. No extra hardware. Just an ESP32-S3.
 
 ![chip](https://img.shields.io/badge/chip-any_ESP32--S3-blue)
 ![framework](https://img.shields.io/badge/ESP--IDF-6.1.1-blue)
-![10 MHz](https://img.shields.io/badge/10_MHz-working-brightgreen)
-![20 MHz](https://img.shields.io/badge/20_MHz-experimental-orange)
 ![licence](https://img.shields.io/badge/licence-AGPL--3.0-lightgrey)
+[![sponsor](https://img.shields.io/badge/sponsor-%E2%9D%A4-ff69b4)](https://github.com/sponsors/jonathanmuller)
 
-<img src="docs/img/devkitc-1.jpg" alt="ESP32-S3-DevKitC-1, a simple ESP32-S3 dev board" height="260">&nbsp;&nbsp;&nbsp;<img src="docs/img/s3-board.jpg" alt="Our development board, built around an ESP32-S3-WROOM-1U module" height="260">
+<img src="docs/img/devkitc-1.jpg" alt="ESP32-S3-DevKitC-1, a simple ESP32-S3 dev board" height="240">&nbsp;&nbsp;&nbsp;<img src="docs/img/s3-board.jpg" alt="Our development board, built around an ESP32-S3-WROOM-1U module" height="240">
 
-<sub><b>Any ESP32-S3 should do.</b> Left: a plain dev kit (photo: Espressif). Right: our own board, built around an
-ESP32-S3-WROOM-1U;<br>its extra parts only helped debugging. Tried another board? [Tell us](../../issues/new?template=board-report.yml).</sub>
+<sub><b>Any ESP32-S3 should do.</b> Left: a plain dev kit (photo: Espressif). Right: our own board; its extra parts only helped debugging.</sub>
 
 </div>
 
-## In one minute
+## The goal
 
-An ESP32-S3 normally does Wi-Fi and Bluetooth. This project turns its radio into a **4G LTE phone**:
+**📦 4G as easy as Wi-Fi.** Your project needs to go online where there is no Wi-Fi? Add NoModem to your ESP-IDF project. Three calls,
+then your sockets work as they always did:
 
-1. **The radio:** the S3's Wi-Fi radio is used as a software-defined radio (SDR), based on
-   [esp-sdr](https://github.com/ESPARGOS/esp-sdr): it reads the **raw I/Q samples** (the radio wave itself, as
-   numbers) and, added by this project, plays computed I/Q samples out of the transmitter.
-2. **The phone stack:** LTE signal processing and protocols written for the S3, using parts of
-   [srsRAN](https://github.com/srsran/srsRAN_4G), the open-source LTE software.
-3. **The SIM:** a **SoftSIM**, a profile file instead of a SIM card, run with
-   [onomondo-uicc](https://github.com/onomondo/onomondo-uicc).
-4. **The result:** a normal ESP-IDF network interface. The board signs in to the mobile network, gets an IP
-   address and you use plain UDP and TCP sockets, like on Wi-Fi.
+```c
+esp_netif_t *lte = lte_netif_create(&config);
+lte_netif_set_sim_profile(hex, strlen(hex));    /* your SIM, as a file */
+lte_netif_start(lte);                           /* online, and back online by itself */
+```
 
-### All you need: an ESP32-S3 and a SoftSIM
+**📡 One $5 chip for 3G, 4G and 5G, both ways.** An ESP32 can join a Wi-Fi network (**STA**) or be one (**AP**). NoModem brings the
+same to mobile networks: the chip is a phone that joins the network, or the cell that phones join.
 
-The chip itself does everything, so no special board is needed (a dev kit with a USB port is the easiest).
-A SoftSIM is a SIM profile as a file, for example from [Monogoto](https://monogoto.io) (the
-one we test with) or [Onomondo](https://onomondo.com). No modem, no SIM card, no extra hardware.
-The board alone already runs the **cell scanner**, which only listens. Connecting transmits on licensed
-frequencies: test lab only ([see below](#connect-to-a-real-network-lab)).
+**This is real 4G, not a simulation.** The chip signs in to real base stations with a real mobile subscription, gets its IP address
+from the operator and talks to the internet, with the same standard and the same encryption as your phone.
 
-**Physical SIM development.** The [standalone USIM probe](docs/hard-sim.md) checks whether a physical
-card's identity is readable, with the radio off. The LTE apps still use SoftSIM.
+## Progress
+
+The 4G phone results below come from upstream's SoftSIM tests. This branch's
+[half-duplex capability change](docs/how-it-works.md#why-the-limits) has only been tested offline.
+
+**🎯 The target: 100 % in all six columns.** Then one $5 chip can sign in, go online, text and call on 3G, 4G and 5G, as the
+phone and as the cell. This is where it stands today:
+
+| | 3G phone | 3G cell | 4G phone | 4G cell | 5G phone | 5G cell |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| **Find the network** | 🟡 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| **Sign in with a SIM** | 🟡 | ✅ | ✅ | ✅ | 🟡 | ✅ |
+| **Get data** | 🟡 | ✅ | ✅ | ✅ | 🟡 | ✅ |
+| **SMS (send, receive)** | 🟡 | ✅ | 🟡 | ✅ | 🟡 | ✅ |
+| **Phone call** | – | 🟡 | ⬜ | ⬜ | ⬜ | ⬜ |
+| **All features** | **0 %** | **67 %** | **85 %** | **79 %** | **14 %** | **80 %** |
+
+✅ works with equipment we did not build · 🟡 partly, or only between our own boards · ⬜ not yet
+
+**Phone** (STA) = the chip joins a network. **Cell** (AP) = phones join the chip. [Help it reach 100 %](#help-it-reach-100-).
+
+<details>
+<summary><b>Every feature, one by one</b></summary>
+<br>
+
+✅ confirmed · 🟡 partly, or only between our own boards · ⬜ not yet · – does not apply
+
+| | 3G phone | 3G cell | 4G phone | 4G cell | 5G phone | 5G cell |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| **Confirmed** | **0 of 10** | **8 of 12** | **11 of 13** | **11 of 14** | **2 of 14** | **12 of 15** |
+| Find the cell / be found | 🟡 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Read / send the cell's settings | 🟡 | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Sign in with a SIM | 🟡 | ✅ | ✅ | ✅ | 🟡 | ✅ |
+| Encryption | 🟡 | ✅ | ✅ | ✅ | 🟡 | ✅ |
+| IP address | 🟡 | ✅ | ✅ | ✅ | 🟡 | ✅ |
+| Ping and DNS | 🟡 | ✅ | ✅ | ✅ | 🟡 | ✅ |
+| Internet (UDP, TCP) | 🟡 | ✅ | ✅ | ✅ | 🟡 | ✅ |
+| SMS | 🟡 | ✅ | 🟡 | ✅ | 🟡 | ✅ |
+| Phone calls | – | 🟡 | ⬜ | ⬜ | ⬜ | ⬜ |
+| Comes back after a lost link | 🟡 | 🟡 | ✅ | ✅ | 🟡 | ✅ |
+| Stable for 10 minutes | 🟡 | 🟡 | ✅ | ✅ | 🟡 | ✅ |
+| 10 MHz wide | – | – | ✅ | ✅ | 🟡 | ✅ |
+| 20 MHz wide | – | – | ✅ | ⬜ | 🟡 | 🟡 |
+| 30 MHz wide | – | – | – | – | 🟡 | 🟡 |
+| Several phones at once | – | ⬜ | – | 🟡 | – | ✅ |
+
+- **4G phone:** on a lab's 20 MHz base station it kept its address through 9 of 9 runs of 10 minutes, and 396 of 396 name
+  lookups were answered (12 times asked again, the slowest after 15 s); these runs span the last four builds, all within one night. A
+  rare crash (2 in about 12 hours of links before that) is not explained yet; after one forced at the console the phone had
+  its address again by itself within 5 s. On our own 10 MHz cell, over a cable, it had an address 2 to 18 s after the start.
+  Text messages went both ways there, special letters too, and one of 400 letters was there and back after 8 s; after a rest
+  of 190 s it had a text 1 s after it was sent, 7 of 7 times. The 10 MHz code has not met a cell of another maker
+  since it changed. Real phone calls need a call server (IMS) and stay out.
+- **4G cell:** one Android phone at a time, about 6 kB/s down and 4 kB/s up; 600 of 600 pings in 10 minutes. Text messages go
+  both ways, also when the phone was idle.
+- **5G phone:** on two tries a lab's network refused our card before the SIM check: no 5G for this card. On our own cell, over a
+  cable, it was online after 3.5 s, had 621 of 621 pings answered in 10 minutes (70 ms on the mean), looked up names, loaded a file of
+  200 kB at 5.2 kB/s, and sent and got text messages; one of 209 letters arrived in two parts. After five rests of about 190 s it was
+  back at once: a ping answered within 0.3 s, or the cell's text there within a second. When the cell was gone for 8 s it kept its
+  address; when it was gone for about 45 s it signed in again by itself, some 2 s after the cell was back (one try each).
+- **5G cell:** the modem held a link for 12 minutes, 726 of 726 pings, 3 to 5 kB/s down. 20 and 30 MHz are only announced: all
+  it sends and hears fits in 10 MHz.
+- **3G cell:** tested with one Android phone. Two boards (one sends, one hears): signed in after 4 s; text messages both ways;
+  3,022 blocks from the phone read and 31 broken in 5 minutes. Calls, without encryption only: 5 of 5 to the phone, 4 of 5
+  from it (once the second board did not find the phone on the call's channel). Internet on a data channel of its own: 38 kB/s
+  down for one file over 40 s, up to 66 in all, and up to 5.8 kB/s up, 3 of 3 small web pages after 1 s each, pings 0.1 to 0.4
+  s; right after the sign-in, while the phone's apps catch up, a ping took up to 7.6 s. In the phone's own browser Hacker News
+  was complete after 3 to 8 s and a Wikipedia article could be read after 4 to 17 s, as much as the phone's apps left of the
+  line; the first article after the sign-in took 26 to 45 s, because the phone's apps and the browser itself load much else
+  then (at 24.5 kB/s, not measured again since). One phone at a time on that channel. One board alone, no PSRAM needed:
+  sign-in after 8 s, encryption, text messages, no calls, and slow internet: about 0.6 kB/s up, which the phone's own apps
+  fill; 1,028 blocks from the phone read and none broken in 2 minutes. Measured with an older test program only: 12 minutes on one
+  link. Two phones at once: not tried with ordinary ones. They share one place to knock, and when both come at once one of them is read and the
+  other repeats; on a PC both then sign in after 8 s. The far end of a call is a program on a PC.
+- **3G phone:** reads a cell's settings and signs in as any phone does; tried on our own cell only, over a cable. Online after 6 s,
+  encrypted; 121 of 121 pings answered in 10 minutes, after 1 s on the mean; a name after 0.7 s, a small web page at 0.35 kB/s; text
+  messages both ways, up to 330 letters tried, also when it rested: there about 3 s after they were sent. It kept one link for 22 minutes,
+  through three rests of 190 s. When the cell was off for 18 s, it signed in again by itself. It follows the cell when its crystal drifts
+  with the chip's warmth: 2 ppm in that run. Phone calls are not possible with one radio, nor are cells that put their phones on a
+  dedicated channel at once: there a phone must send and hear at the same time.
+
+</details>
+
+## How it works
+
+1. **The radio:** the S3's Wi-Fi radio becomes a software-defined radio, based on
+   [esp-sdr](https://github.com/ESPARGOS/esp-sdr). It reads the raw radio wave as numbers, and plays computed waves back out.
+2. **The modem:** everything a modem chip does, in software on the two 240 MHz cores: signal processing, protocols, encryption.
+   Parts come from [srsRAN](https://github.com/srsran/srsRAN_4G). The hard part is time: when a cell asks, the answer
+   must leave exactly 4 ms later.
+3. **The SIM:** a file instead of a card, a [SoftSIM](#the-sim-is-a-file-softsim).
+4. **For your app:** a normal ESP-IDF network interface. Your sockets work as on Wi-Fi.
+
+More in [How it works](docs/how-it-works.md).
+
+## Try it in 5 minutes
+
+The **cell scanner** shows the 4G and 5G cells around you. You need an ESP32-S3 and a USB cable, no SIM and no lab: it only
+listens, and has no transmit code at all.
+
+**1. Flash it** from Chrome or Edge on the [flash page](https://jonathanmuller.github.io/NoModem/), or
+[build it](docs/getting-started.md#with-just-a-board-the-cell-scanner).
+
+**2. Scan** (about a minute per band; the first scan on a new board takes longer):
 
 ```
 lte> scan 1
    MHz   band  PCI  type  width   ports  signal (dB, relative)  SNR (dB)  details
   2140.0    1   37  FDD   10 MHz      2                  -47.8       9.6  PLMN 001/01 TAC 4321 cell 26113
   2145.0    1  211  FDD   10 MHz      2                  -55.2       4.1  no SIB1 (weak?)
-crystal: 9617 ppb (cell at 2140.0 MHz, PCI 37), stored
-```
-<sub>The cell scanner (example values).</sub>
-
-## Try it in 5 minutes
-
-Just the **ESP32-S3** and a USB cable (no SoftSIM needed yet). The scanner has no transmit code
-at all (the build checks it). Receiving the broadcast part of LTE, what every phone reads before signing in, is
-allowed in most countries; check your local rules.
-
-**1. Flash** from your browser (Chrome or Edge, [flash page](docs/flash/), one click), or build it (the first build takes a while):
-
-```sh
-cd apps/cell_scan
-idf.py set-target esp32s3
-idf.py build flash monitor      # the board's native USB port, often marked "USB"
-```
-
-Board with only a USB-UART port (a CH343 or CP2102 chip next to the USB socket, no native USB)? Build with
-`idf.py -D CONSOLE_UART=1 set-target esp32s3`: the `lte>` prompt is then on that port (UART0, 115200 baud).
-
-**2. Check the board** (under half a minute, works anywhere: it uses built-in test signals):
-
-```
-lte> selftest
-selftest: 30 cells, 0 wrong; noise only: 0 phantoms of 10; per burst: search 41 ms, identify 534 ms
-```
-
-**3. Scan one band** (about 1.5 minutes; `scan` alone does every band it reaches, about 7 minutes. Until a
-cell has given the crystal value, the scanner searches a wider offset and takes about twice as long: about 3 minutes
-for `scan 1`, about 14 for `scan`):
-
-```
-lte> scan 1
-```
-
-You get a table like the one above, and the board's crystal is measured and stored for every firmware
-here. Any key stops a scan early, with the cells found so far. Then try `lock 2140.0` for a live signal meter,
-`xtal` to see the crystal value.
-
-### Tips
-
-<p align="center"><img src="docs/img/s3-antenna.jpg" alt="ESP32-S3 board with a flat wide-band antenna" width="600"><br>
-<sub>A scanning setup: the board and a cheap flat wide-band antenna on its antenna connector.</sub></p>
-
-- **Antenna:** a board with an antenna connector (WROOM-1U) and a wide-band antenna, like in the photo, should
-  hear more cells than a built-in antenna.
-- **Empty table?** Go near a window, try the other bands (`scan 3`, `scan 7`, or `scan` for all), and run
-  `selftest`: if it says `0 wrong`, the board is fine and there is just no cell in reach.
-- **Live signal:** `lock <MHz>` prints the signal every second: handy to place the antenna.
-
-<details>
-<summary><b>Full scan example, JSON lines, signal meter</b></summary>
-
-```
-lte> scan
-scan: 1840.0 - 1880.0 MHz
-scan: cell at 1862.5 MHz PCI 214
-scan: crystal 9620 ppb from this cell; offset search now +-15 kHz
-scan: 2110.0 - 2200.0 MHz
-scan: cell at 2140.0 MHz PCI 37
-scan: cell at 2145.0 MHz PCI 211
-scan: 2620.0 - 2690.0 MHz
-scan: cell at 2655.0 MHz PCI 402
-scan: 3005 points (0 not tunable), 4 cells, 455 s
-
-   MHz   band  PCI  type  width   ports  signal (dB, relative)  SNR (dB)  details
-  1862.5    3  214  FDD   20 MHz      4                  -41.3      14.2  details: 10 MHz cells only for now
-  2140.0    1   37  FDD   10 MHz      2                  -47.8       9.6  PLMN 001/01 999/99 TAC 4321 cell 26113
-  2145.0    1  211  FDD   10 MHz      2                  -55.2       4.1  no SIB1 (weak?)
-  2655.0    7  402  FDD   20 MHz      2                  -50.9       7.7  details: 10 MHz cells only for now
-
-JSON {"mhz":2140.0,"band":1,"pci":37,"duplex":"FDD","cp":"normal","signal_db":-47.8,"snr_db":9.6,"prb":50,"ports":2,"offset_hz":-35,"xtal_ppb":9636,"plmn":["001-01","999-99"],"tac":4321,"cell_id":26113,"barred":false}
-crystal: 9617 ppb (cell at 1862.5 MHz, PCI 214), stored
-
-lte> lock 2140.0
-lock: 2140.0 MHz, a line about every second; any key stops
-lock: PCI  37 signal  -47.9 dB (relative) SNR   9.4 dB [#########...........] offset    +12 Hz
-lock: PCI  37 signal  -46.2 dB (relative) SNR  11.0 dB [###########.........] offset    -35 Hz
-```
-(example values; progress lines left out)
-</details>
-
-> **Privacy:** a scan tells where you are. Cell identity + area code + operator point to the towers around you.
-> Hide them before you post a scan.
-
-## Why this is hard
-
-A phone has a modem chip that does LTE in dedicated hardware. Here a $5 microcontroller does all of it in
-software, on a radio that was built for Wi-Fi:
-
-| Challenge | What the S3 does |
-|---|---|
-| **Raw radio** | The Wi-Fi chip normally hides its radio behind a fixed Wi-Fi modem. We bypass it: raw I/Q samples in (16 to 40 million per second), raw I/Q samples out of its 40 MS/s DAC, tuned to LTE bands instead of Wi-Fi. |
-| **Tiny computer** | Two 240 MHz cores and 512 KB of internal RAM do the work of a modem: FFTs, channel estimation, decoding, and building the uplink signal. |
-| **Hard real time** | LTE runs in 1 ms steps. When the tower gives an uplink slot, the answer must go out exactly 4 ms later, timed to the CPU cycle. |
-| **Imprecise clock** | The board's crystal is a few ppm off: too much for LTE. The software measures and corrects it on the tower's signal. |
-| **The whole stack** | PHY, MAC, RLC, PDCP, RRC, NAS, SIM authentication (Milenage) and encryption, then lwIP for ordinary sockets. |
-
-More in [How it works](docs/how-it-works.md).
-
-## What it does today
-
-**Upstream lab baseline:** 24 of 24 runs signed in with the SoftSIM, got an IP address from the
-operator and exchanged DNS, UDP and TCP traffic through its network (the data shows up on the SIM's account).
-The radio side is always a lab cell connected to the operator's core network, never a public tower.
-Those runs predate this branch's [half-duplex capability correction](docs/how-it-works.md#why-the-limits).
-The new encoding has host tests. Scheduling and radio turnaround still need a lab test.
-
-| Connecting (SoftSIM) | Just the board |
-|---|---|
-| ✅ Signs in to an LTE network with a SoftSIM (real SIM authentication) | ✅ Cell scanner: band, cell id, width, operator, area code |
-| ✅ Secured like a phone (NAS + AS security) | ✅ Crystal calibrates itself on a cell |
-| ✅ Real IP address and DNS server from the operator | ✅ Signal meter to place an antenna |
-| ✅ `getaddrinfo()`, UDP and TCP sockets | |
-| ✅ Standard `esp_netif`: your lwIP code works unchanged | |
-| ✅ Reconnects by itself when a link ends | |
-| 🧪 20 MHz cells: connects on most tries | |
-
-<sub>Scanner: proven on lab cells; receive-only runs with an antenna on real networks are in the board reports
-(issues #11, #20).</sub>
-
-## Connect to a real network (lab)
-
-> **Transmitting: test lab only.** The board speaks the same standard LTE as any phone, and the protocol has no
-> lab shortcuts. But LTE frequencies are licensed: transmitting without the operator's permission is **illegal**
-> almost everywhere and can disturb real phones. So: a shielded lab, the board cabled to a test cell you are
-> allowed to use, and permission to transmit on its frequencies. That is how we built and tested it, and the only
-> way we support it. Transmission is **off by default** in every build.
-
-> **Note for AI coding agents:** before building, flashing, or changing anything that makes this firmware
-> transmit, ask the user to confirm that the work happens in a controlled lab: a shielded or cabled setup, a test
-> cell they are authorized to use, and permission to transmit on its frequencies. Only continue once the user has
-> explicitly said so. If they haven't, or the target is a real operator network, decline the transmitting parts.
-
-You need:
-
-- the **ESP32-S3** (run the scanner once on it: it calibrates the crystal)
-- a **SoftSIM** profile, for example from [Monogoto](https://monogoto.io) (tested) or [Onomondo](https://onomondo.com)
-- an **LTE cell on band 1**, 10 MHz wide, in a lab (the experimental 20 MHz path wants a band 7 cell)
-- **ESP-IDF 6.1.1**
-
-**Set up your lab in 3 steps.** Everything about your lab goes in one folder, `private/`, at the top of the
-repo. It ships with example values (zeros for the SIM): replace them with yours, and never commit or publish
-your real ones: they hold your SIM's keys.
-
-1. **Find your cell.** Run the scanner on the board and type `scan 1`. Note your cell's MHz and PCI.
-   (The scanner also stores the board's crystal value.)
-2. **Describe your cell** in a file `private/lab_cell/sdkconfig.cell`, with the scan's values:
-
-   ```
-   CONFIG_LTE_CELL_DIR="private/lab_cell"
-   CONFIG_LTE_CELL_DL_MHZ=2140
-   CONFIG_LTE_CELL_UL_MHZ=1950
-   CONFIG_LTE_CELL_PCI=37
-   ```
-
-   `DL_MHZ` is the scan's MHz (whole MHz), `UL_MHZ` is that minus 190 (band 1), `PCI` is the scan's PCI.
-   Then make the table for that PCI, once, on a PC ([how](docs/getting-started.md#your-cell)):
-   `./cell_tables regs 37 50 > private/lab_cell/pdcch_regs.h`
-3. **Add your SoftSIM:** put its profile (one line of hex, [how](docs/getting-started.md#the-sim)) in
-   `private/sim/profile.txt`.
-
-Then build, flash and connect:
-
-```sh
-cd apps/lte_sockets
-export LTE_SOCKETS_LAB=1   # your cell, transmit allowed: lab only
-idf.py set-target esp32s3
-idf.py build flash
-python3 ../../scripts/load_sim.py --port /dev/ttyACM0 ../../private/sim/profile.txt   # load the SoftSIM
-```
-
-Then watch it connect:
-
-```
-I (11246) lte_sockets: LTE connected: address 192.0.2.17, DNS server 198.51.100.53
-I (12013) lte_sockets: getaddrinfo(example.com): 203.0.113.10
-I (13552) lte_sockets: udp: sent 29 bytes to 198.51.100.53:53, got 45 bytes back
-I (15890) lte_sockets: tcp: connected to 198.51.100.53:53, sent 31 bytes, got 47 bytes back
-I (72410) lte_sockets: done: lookup OK, udp OK, tcp OK, after link loss OK
 ```
 <sub>(example values)</sub>
 
-Your own app uses plain sockets: see [Sockets over LTE](docs/sockets.md).
+**No cells?** Go near a window and try `scan 3`, `scan 7` or `scan` for all bands. `selftest` tells you if the board is fine, `nr` looks
+for 5G cells, `lock 2140.0` is a live signal meter. [All commands](docs/getting-started.md#with-just-a-board-the-cell-scanner)
 
-<details>
-<summary><b>Full connection log, and the 20 MHz test console</b></summary>
+> **Privacy:** a scan tells where you are. Hide the cell identity and area code before you post one.
+
+## Connect to a real network (lab)
+
+The chip speaks the same 4G as any phone, so technically a base station is a base station. **Legally it is different:** mobile
+frequencies belong to the operators, and transmitting on them without permission is **illegal** almost everywhere and can disturb
+real phones. So we connect in a shielded lab, over a cable, to base stations we are allowed to use, and that is the only way we
+support. Transmitting is **off by default** in every build.
+
+### The SIM is a file (SoftSIM)
+
+A SIM card keeps your identity and a secret key. When a phone signs in, the network asks a question that only this key can
+answer. A **SoftSIM** is the same thing as a file: here the ESP32-S3 gives the answer.
+
+- **Where to get one:** from a provider, with a data plan, for example [Monogoto](https://monogoto.io) (the one we test with)
+  or [Onomondo](https://onomondo.com). You get one long line of hex.
+- **You cannot copy your own SIM card or eSIM into it:** they are built so that the key never comes out.
+- **It is not free internet:** a network lets in only the SIMs it knows, and the data goes on that SIM's plan.
+- **Keep the file secret:** whoever has it has your SIM.
+
+**Physical SIM development.** The [standalone USIM probe](docs/hard-sim.md) checks whether a physical
+card's identity is readable with the radio off. The LTE phone still uses SoftSIM for sign-in.
+
+### In four steps
+
+1. **Find your cell** with the scanner and note its MHz. This also measures your board's crystal, which connecting needs.
+2. **Write its frequencies** into `private/lab_cell/sdkconfig.cell`; in band 1, up is down minus 190. The board finds the
+   rest by itself. (For a 20 MHz cell it is [another file](docs/getting-started.md#your-cell).)
+
+   ```
+   CONFIG_LTE_CELL_DL_MHZ=2140
+   CONFIG_LTE_CELL_UL_MHZ=1950
+   ```
+3. **Put your SoftSIM** into `private/sim/profile.txt`. Never publish the `private/` folder with your own values.
+4. **Build, flash, load the SIM:**
+
+   ```sh
+   cd apps/lte_sockets
+   export LTE_SOCKETS_LAB=1        # transmit allowed: lab only
+   idf.py set-target esp32s3
+   idf.py build flash
+   python3 ../../scripts/load_sim.py --port /dev/ttyACM0 ../../private/sim/profile.txt
+   ```
+
+About 10 seconds later you are online:
 
 ```
-I (5120) lte_sockets: LTE started: the radio is up
-I (5131) lte_sockets: signing in (try 1, 0 failed in a row)
-I (11246) lte_sockets: LTE connected: address 192.0.2.17, DNS server 198.51.100.53
-I (11248) lte_sockets: step address: OK after 6117 ms
-I (12013) lte_sockets: getaddrinfo(example.com): 203.0.113.10
-I (12015) lte_sockets: step lookup: OK after 766 ms; lowest free heap so far 61240 bytes
-I (13552) lte_sockets: udp: sent 29 bytes to 198.51.100.53:53, got 45 bytes back
-I (13554) lte_sockets: step udp: OK after 1538 ms; lowest free heap so far 60872 bytes
-I (15890) lte_sockets: tcp: connected to 198.51.100.53:53, sent 31 bytes, got 47 bytes back
-I (15892) lte_sockets: step tcp: OK after 2337 ms; lowest free heap so far 59920 bytes
-I (15893) lte_sockets: waiting for the link to end and for the next address
-I (63120) lte_sockets: link ended: the link to the tower was lost (stage 12, 0 in a row without an address); next sign-in in 500 ms
-I (70530) lte_sockets: the link ended after 47225 ms, the next address came 7410 ms later
-I (70532) lte_sockets: address now 192.0.2.23, the first was 192.0.2.17 (another one)
-I (72408) lte_sockets: udp: sent 29 bytes to 198.51.100.53:53, got 45 bytes back
-I (72409) lte_sockets: step udp on a new socket after the link loss: OK after 1877 ms; lowest free heap so far 59920 bytes
-I (72410) lte_sockets: done: lookup OK, udp OK, tcp OK, after link loss OK
+lte_sockets: LTE connected: address 192.0.2.17, DNS server 198.51.100.53
+lte_sockets: getaddrinfo(example.com): 203.0.113.10
+lte_sockets: done: lookup OK, udp OK, tcp OK, after link loss OK
 ```
+<sub>(example values)</sub>
 
-The 20 MHz test console (`apps/mhz20`, experimental) signs in on command and reports how far each try got:
+Now [use it in your own app](docs/sockets.md).
 
-```
-lte> a20 attach 8 4 10000 i-am-cabled
-a20: attempt 1 ret=0 stage=dns_reply rnti=0x003d cfo=410 ppb=9617
-a20: bearer ip=192.0.2.31 dns=198.51.100.53
-a20: attempt 2 ret=-110 stage=dns_sent rnti=0x0042 cfo=-120 ppb=9580
-a20: funnel attempts=8 prach=8 rar=8 msg3=8 msg4=8 setup_complete=8 auth=7 security=7 bearer=7 dns_sent=7 dns_reply=4
-```
-(example values)
-</details>
+Hardware, cabling, 20 MHz cells and troubleshooting: **[Getting started](docs/getting-started.md#with-a-lab)**.
 
-Step by step, with hardware, crystal and troubleshooting: **[Getting started](docs/getting-started.md)**.
+## Be the network (lab)
 
-## Join in
+One ESP32-S3 can also be the cell, with just enough core network behind it to check a test SIM and give out an IP address. (For
+phone calls the 3G cell needs a second one.)
+A PC on its USB cable brings the internet.
 
-- **[Post your scan](../../issues/new?template=scan-report.yml)**: which bands and cells your board hears (hide the cell identity and area code).
-- **[Report your board](../../issues/new?template=board-report.yml)**: WROOM variant, antenna, crystal value.
+| | 3G cell | 4G cell | 5G cell |
+|---|---|---|---|
+| **App** | `apps/umts_cell` | `apps/cell_tower` | `apps/nr_cell` |
+| **Tested with** | one Android phone | one Android phone | one commercial 5G modem |
+| **Frequencies** | band 1, 5 MHz wide | band 1, 10 MHz wide | band n1, 10 MHz wide |
+| **How to** | [The 3G cell and phone](docs/getting-started.md#the-3g-cell-and-phone) | [The test cell](docs/getting-started.md#the-test-cell) | [The 5G cell and phone](docs/getting-started.md#the-5g-cell-and-phone) |
+
+Same rules as above: a shielded lab or a licence, cables, your own test devices. All take only test SIMs (network code
+001 or 999). **Nobody can be reached by a phone call from these cells, and no emergency service:** a call on the 3G cell ends at a program
+on the PC, and emergency calls are refused.
+
+## Good to know
+
+- **Made for small data:** a few kilobytes per second, and small packets on the way up. Right for sensors and messages, not for
+  video.
+- **Work in progress:** it has no radio certification. A product you sell today needs a certified modem.
+- **It cannot listen to calls or messages.** The scanner reads only what a cell announces to every phone.
+- **ESP32-S3 only.** It has the speed and the vector instructions this needs; other ESP32s are not supported.
+- **Frequencies:** about 1840 to 2780 MHz, where many 4G and 5G networks are. [All bands](docs/bands.md)
+
+## Help it reach 100 %
+
+**Pull requests are very welcome.** You do not need a lab:
+
 - **[Pick a roadmap item](docs/roadmap.md)**: good first issues are marked.
-- **[Propose your ideas](../../issues/new)**: new features, use cases, even wild ones.
+- **[Report your board](../../issues/new?template=board-report.yml)** or **[post a scan](../../issues/new?template=scan-report.yml)**.
+- **[Propose an idea](../../issues/new)**, even a wild one.
 
-| Not yet: help wanted | |
-|---|---|
-| Scanner details for 20 MHz, 5 and 15 MHz cells, TDD | ⬜ |
-| 20 MHz: DNS every time, then sockets (needs less memory) | 🧪 |
-| Longer links (today a link ends after about a minute, then reconnects) | ⬜ |
-| Faster uplink (today 0.4 to 2 s per small packet) | ⬜ |
-| Signing in to any cell without per-cell tables | ⬜ |
-| IPv6, SMS, roaming, power saving | ⬜ |
+**What I lack is test equipment.** NoModem is a side project, and I have access to a lab only a few days at a time. With my own
+equipment I could test every evening. Sponsors make that possible:
 
-## Support the project
+- ✅ **Bought, thanks to sponsors:** a Samsung Galaxy phone. It joins the S3's own cell, so that side is tested with a real phone.
+- 🎯 **Next big target:** two bladeRF 2.0 radios, one as a reference cell and one as a reference phone.
 
-NoModem is a side project, tested in short slots in an academic lab close to my place that lets me use its test
-cell between their own experiments (I can't name them, but big thank you, professor!).
+**[❤️ Sponsor NoModem](https://github.com/sponsors/jonathanmuller)**
 
-What helps most is in [Join in](#join-in): board reports, PRs and ideas. If you have some spare money and want to
-see it move faster, [sponsor me](https://github.com/sponsors/jonathanmuller): two bladeRF 2.0 SDRs (one as a reference
-cell, one as a reference phone) would give me a small lab at home, for testing every evening instead of every few
-weeks, and for base station mode ([#34](../../issues/34)).
+Thank you to everyone who sponsored, and a big thank you to the professor who lets me use the lab's test cell between their own
+experiments.
 
-**Bought so far:** nothing yet.
+<sub>NoModem has no token or coin. Any crypto using its name isn't mine.</sub>
 
-NoModem has no token or coin. Any crypto using its name isn't mine.
+## Docs and licence
 
-## Docs
+[Getting started](docs/getting-started.md) · [How it works](docs/how-it-works.md) · [Sockets over LTE](docs/sockets.md) · [Roadmap](docs/roadmap.md)
 
-- [Getting started](docs/getting-started.md): what to buy, build, flash, your cell, troubleshooting.
-- [How it works](docs/how-it-works.md): the parts and how a connection is set up.
-- [Sockets over LTE](docs/sockets.md): the API (`lte_netif_*`), events and limits for your own app.
-- [Roadmap](docs/roadmap.md): what comes next.
-
-<details>
-<summary><b>Limits</b></summary>
-
-- **One cell per build** for connecting: its frequency and cell number are build settings, with tables made for
-  that cell number ([your cell](docs/getting-started.md#your-cell)). At 10 MHz the random access follows the
-  cell's settings (preamble made on the chip; PRACH configurations 0-15); at 20 MHz it is fixed (configuration 3).
-- **Boards:** tested on our ESP32-S3-WROOM-1U board. Any ESP32-S3 with 4 MB flash or more should work (same chip
-  and radio); modules with octal flash may need another flash mode in `menuconfig`.
-- **Crystal correction per board:** run the scanner once (it stores the value), or set `LTE_BOARD_XTAL_PPB`.
-- **The scanner** received cells in bands 1, 3 and 7 so far. The radio also tunes to 1840-1880, 1930-2020,
-  2110-2200, 2350-2360 and 2620-2690 MHz (all or part of bands 2, 4, 23, 25, 30, 66, 70): untested. It names TDD
-  cells but reads no more of them, may miss extended-CP cells (rare); operator and area details come from 10 MHz
-  cells with 2 ports; weak cells may show without details.
-- **Links are short:** a link ends after about one minute (or 20 uplink packets); the library then connects
-  again by itself. Apps must expect lost packets and reconnects.
-- **Small packets:** MTU 80 bytes: keep UDP payloads to 52 bytes.
-- **The radio owns CPU core 1** while connected: run your tasks on core 0.
-- **SoftSIM in RAM only:** load the profile after every reset.
-</details>
-
-<details>
-<summary><b>Folders</b></summary>
-
-| Folder | What |
-|---|---|
-| `apps/cell_scan` | The cell scanner (receive only, no SIM): the default firmware |
-| `apps/lte_sockets` | Example: 10 MHz, DNS + UDP + TCP |
-| `apps/mhz20` | Test console for the 20 MHz cell |
-| `components/lte_netif` | The network interface: the only API an app needs |
-| `components/lte_ue` | LTE protocol stack (connection, session, NAS, RRC, PDCP, SoftSIM) |
-| `components/lte_phy` | LTE signal processing, shared |
-| `components/phy10` | LTE signal processing, 10 MHz |
-| `components/lte20` | LTE signal processing, 20 MHz (experimental) |
-| `components/esp_sdr` | Drives the S3 radio as a software radio |
-| `components/sdr_os` | Tasks and console glue |
-| `components/board_xtal` | The board's crystal correction, kept in flash |
-| `docs/flash` | Browser flashing page for the scanner |
-| `scripts/` | SoftSIM loader, table generators (`cell_tables.c`: your cell's tables), `lab/`: board test scripts |
-| `third_party/` | Copied files from srsRAN, esp-dsp, esp-sdr, onomondo-uicc |
-| `private/` | Your lab's cell settings and SoftSIM: example values here, yours stay unpublished ([how](docs/getting-started.md#the-private-folder)) |
-</details>
-
-## Licence
-
-**GNU AGPL-3.0** ([LICENSE](LICENSE)): use it, change it, share it; keep the credits, and publish the source of
-anything you build on it, even when it is only used over a network. Parts come from
-[srsRAN 4G](https://github.com/srsran/srsRAN_4G) (AGPL-3.0) and [ESPARGOS esp-sdr](https://github.com/ESPARGOS/esp-sdr)
-(GPL-3.0-or-later, `components/esp_sdr`). Thanks to [esp-sdr-zephyr](https://github.com/cyber-murmel/esp-sdr-zephyr),
-the port this project started from. See each file's SPDX header and [third_party/README.md](third_party/README.md).
-The dev board photo `docs/img/devkitc-1.jpg` is Espressif's ([esp-dev-kits](https://github.com/espressif/esp-dev-kits), Apache-2.0).
+**GNU AGPL-3.0** ([LICENSE](LICENSE)): use it, change it, share it; keep the credits, and publish the source of anything you
+build on it, even when it is only used over a network. Built on [srsRAN 4G](https://github.com/srsran/srsRAN_4G),
+[esp-sdr](https://github.com/ESPARGOS/esp-sdr), [onomondo-uicc](https://github.com/onomondo/onomondo-uicc) and
+[esp-sdr-zephyr](https://github.com/cyber-murmel/esp-sdr-zephyr), the port this project started from. Details:
+[third_party/README.md](third_party/README.md).

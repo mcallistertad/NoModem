@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* The scan: per 100 kHz raster point PSS rounds (cell_search.h), SSS for the cell id, then per new FDD cell the MIB
- * (width, ports, SFN) and for 10 MHz cells SIB1 (PLMNs, TAC, cell identity, band). Receive only. */
+ * (width, ports, SFN) and for 10, 15 and 20 MHz cells SIB1 (PLMNs, TAC, cell identity, band). Receive only. */
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 
 #include <esp_sdr/dl_decode.h>
@@ -13,8 +14,10 @@
 #include <esp_sdr/esp_sdr_rx.h>
 
 #include "lte_phy_internal.h"
+#include "bands.h"
 #include "scan.h"
 #include "candidates.h"
+#include "lte20.h"
 #include "sdr_os.h"
 
 #define P sdr_console_printf
@@ -25,39 +28,45 @@ enum { burst_n = ESP_SDR_SAMPLES_MAX, bursts = 6, raw_per_cs = CS_DEC, cyc_per_r
 static const uint32_t cyc_ms = 240000U;
 static const double cyc_per_dl = 240.0 / 15.36;	/* cycles per 15.36 MS/s sample (the decoder's grid) */
 static const uint32_t pss_in_sf = 104000U;	/* the PSS's useful part 433.3 us into its subframe (FDD, normal CP) */
+/* TDD, normal CP: the PSS is symbol 2 of subframe 1 (or 6), its useful part 4544 Ts = 147.9 us into that subframe. */
+static const uint32_t pss_in_sf_tdd = 35500U;
+float *scan_work[2];
 static float *g_x0, *g_x1;			/* a burst at 1 MS/s, both phases */
 static const float raster_half_hz = 50000.0f;
 
-/* FDD downlink bands the S3 tunes (1840-2780 MHz): band, first and last MHz x 10. */
-static const struct { uint8_t band; uint16_t lo, hi; } bands[] = {
-	{3, 18050, 18800}, {2, 19300, 19900}, {25, 19300, 19950}, {70, 19950, 20200}, {1, 21100, 21700},
-	{4, 21100, 21550}, {66, 21100, 22000}, {23, 21800, 22000}, {30, 23500, 23600}, {7, 26200, 26900},
-};
-
-int scan_band(int32_t khz)
+int scan_init(float *mem)
 {
-	for (size_t i = 0; i < sizeof(bands) / sizeof(bands[0]); i++)
-		if (khz >= bands[i].lo * 100 && khz <= bands[i].hi * 100) return bands[i].band;
-	return 0;
-}
-
-int scan_init(void)
-{
-	g_x0 = malloc(sizeof(float) * 4 * 1024);
-	g_x1 = g_x0 ? g_x0 + 2 * 1024 : NULL;
-	if (!g_x0 || pss_init() != 0) return -ENOMEM;
+	/* The FFT's vector loads drop the low address bits. */
+	float *w = mem ? mem : aligned_alloc(16, sizeof(float) * CS_PSS_FLOATS);	/* the largest first */
+	g_x0 = mem ? mem + CS_PSS_FLOATS : malloc(sizeof(float) * 4 * 1024);
+	float *p = mem ? g_x0 + 4 * 1024 : malloc(sizeof(float) * CS_PSS_REFS);
+	if (!p || !w || !g_x0) return -ENOMEM;
+	scan_work[0] = w;
+	scan_work[1] = g_x0;
+	g_x1 = g_x0 + 2 * 1024;
+	pss_init((int16_t *)p, w);
 	return sdr_phy_worker_start_on(0); /* the SIB1 decoder hands FFTs to the other core */
 }
 
 int scan_diag;
 
-static int tune_khz(int32_t khz)
+int scan_tune(int32_t khz)
 {
 	const int32_t mhz = (khz + 500) / 1000;
 	esp_sdr_fofs_khz = khz - mhz * 1000;
 	const int rc = esp_sdr_set_freq((uint32_t)mhz);
 	sdr_sleep_ms(2);
 	return rc;
+}
+
+int scan_capture(enum esp_sdr_rate rate, uint64_t at, uint32_t period_ms, int32_t ppb, struct esp_sdr_rx_burst *b,
+		 uint64_t *t0)
+{
+	const uint32_t period = (uint32_t)((int64_t)(period_ms * cyc_ms) * (1000000000 + ppb) / 1000000000);
+	while (at < sdr_cycles64() + 2U * cyc_ms) at += period;
+	const int64_t lead_us = (int64_t)(at - sdr_cycles64()) / 240 - 1000;
+	if (lead_us > 0) sdr_sleep_us((uint32_t)lead_us);
+	return esp_sdr_rx_capture_at(rate, burst_n, b, at, 3000, t0);
 }
 
 static float hz_of(int32_t khz) { return (float)khz * 1000.0f; }
@@ -67,6 +76,8 @@ static int32_t ppb_for(int32_t ppb, float cfo_hz, int32_t khz)
 {
 	return ppb - (int32_t)lroundf(cfo_hz * 1e9f / hz_of(khz));
 }
+
+static bool unclear;	/* a PSS stood out, but its SSS did not tell the cell */
 
 /* The cells of one burst (each root over CS_PSS_MIN, identified by its SSS) into found (by PCI, the best kept). */
 static int burst_cells(const struct esp_sdr_rx_burst *b, uint64_t t0, int shifts, struct cell *found, int n,
@@ -101,6 +112,7 @@ static int burst_cells(const struct esp_sdr_rx_burst *b, uint64_t t0, int shifts
 			  id.pss.metric, id.pss.cfo_hz, id.sss.metric, id.sss.second, id.pci, id.sss.sf, id.sss.layout,
 			  id.half, !sure ? "rejected" : fabsf(id.pss.cfo_hz) > raster_half_hz ? "other raster point" :
 			  sure == 2 ? "cell" : "weak (needs a MIB)");
+		unclear |= !sure && fabsf(id.pss.cfo_hz) <= raster_half_hz / 4;
 		if (!sure || fabsf(id.pss.cfo_hz) > raster_half_hz) continue;
 		const float *x = id.half ? g_x1 : g_x0;
 		float e = 0;
@@ -124,13 +136,9 @@ static int pss_round(int shifts, struct cell *found, int max)
 	const uint64_t t_ref = sdr_cycles64();
 	int n = 0, fails = 0;
 	for (int k = 0; k < bursts; k++) {
-		uint64_t at = t_ref + (uint64_t)k * 17U * cyc_ms / 20U;
-		while (at < sdr_cycles64() + 2U * cyc_ms) at += 5U * cyc_ms;
-		const int64_t lead_us = (int64_t)(at - sdr_cycles64()) / 240 - 1000;
-		if (lead_us > 0) sdr_sleep_us((uint32_t)lead_us);
 		struct esp_sdr_rx_burst b;
 		uint64_t t0;
-		const int rc = esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, burst_n, &b, at, 3000, &t0);
+		const int rc = scan_capture(ESP_SDR_RATE_16MSPS, t_ref + (uint64_t)k * 17U * cyc_ms / 20U, 5, 0, &b, &t0);
 		if (rc != 0) {
 			if (scan_diag) P("diag capture failed %d\n", rc);
 			if (++fails > 3) return -EIO;
@@ -142,9 +150,12 @@ static int pss_round(int shifts, struct cell *found, int max)
 	return n;
 }
 
+/* Receive trigger bias, as phy10: 7.5 us trigger latency + 1.25 us into the CP. */
+enum { rx_bias_cycles = 2100 };
+
 /* A capture holding the subframe that starts at cycle `expected` (from 20 us before, as phy10's capture_si); *start:
- * its start on the decoder's grid. */
-static int capture_sf(uint64_t expected, struct esp_sdr_rx_burst *b, int *start)
+ * its start on the decoder's grid. *observed (may be NULL) is the capture's cycle stamp. */
+static int capture_sf(uint64_t expected, struct esp_sdr_rx_burst *b, int *start, uint64_t *observed_out)
 {
 	const uint64_t at = expected - 20U * 240U;
 	const int64_t wait_us = ((int64_t)at - (int64_t)sdr_cycles64()) / 240;
@@ -153,10 +164,19 @@ static int capture_sf(uint64_t expected, struct esp_sdr_rx_burst *b, int *start)
 	uint64_t observed;
 	const int rc = esp_sdr_rx_capture_at(ESP_SDR_RATE_16MSPS, burst_n, b, at, 5000, &observed);
 	if (rc == 0) {
-		const int nominal = (int)lround(((double)((int64_t)expected - (int64_t)observed) - 2100.0) / cyc_per_dl);
-		*start = esp_sdr_dl_refine_cp(b->words, (int)b->count, nominal);
+		const int nominal = (int)lround(((double)((int64_t)expected - (int64_t)observed) - (double)rx_bias_cycles) /
+						cyc_per_dl);
+		/* PSS timing on a weak cell can sit ~210 samples off: wider than the default +-224. */
+		*start = esp_sdr_dl_refine_cp_status(b->words, (int)b->count, nominal, 400, false, NULL);
+		if (observed_out) *observed_out = observed;
 	}
 	return rc;
+}
+
+/* Cycle of the subframe start that landed at sample `start` of a capture stamped `observed`. */
+static uint64_t cycle_of_start(uint64_t observed, int start)
+{
+	return observed + (uint64_t)rx_bias_cycles + (uint64_t)llround((double)start * cyc_per_dl);
 }
 
 /* The next start of subframe `phase` of a `period` ms pattern from frame_start, at least 2 ms ahead. */
@@ -165,53 +185,179 @@ static uint64_t next_sf(uint64_t frame_start, unsigned period, unsigned phase)
 	const uint64_t earliest = sdr_cycles64() + 2U * cyc_ms;
 	uint64_t k = earliest > frame_start ? (earliest - frame_start + cyc_ms - 1) / cyc_ms : 0;
 	k += (period + phase - k % period) % period;
-	return frame_start + k * cyc_ms;
+	/* The cycle counter runs on the crystal: add its error over k ms, as rate_q16 does in read_sib1_20. */
+	const int64_t cycles = (int64_t)(k * cyc_ms);
+	return frame_start + (uint64_t)(cycles + cycles * esp_sdr_get_freq_corr_ppb() / 1000000000);
 }
 
 /* Subframe 0 of the cell: the MIB, and the offset left (*cfo) when the CRS sync is sure of it (*precise: 50 PRB of
- * CRS, coherence >= 0.8 as phy10's read_mib; else the PSS's estimate stands). 1, 0 (none), or -errno. */
+ * CRS, coherence >= 0.8 as phy10's read_mib; else the PSS's estimate stands). Subframe 0 from the CRS sync is tried
+ * at that start even below 0.8: a 4-port cell often lands near 0.5-0.7, and the PSS time can sit ~210 samples off.
+ * 1, 0 (none), or -errno. */
 static int read_mib(struct cell *c, uint64_t *frame_start, struct esp_sdr_rx_burst *b, float *cfo, bool *precise)
 {
-	for (int attempt = 0; attempt < 6; attempt++) {
-		int start, fst, sf;
+	for (int attempt = 0; attempt < 8; attempt++) {
+		int start, fst, sf, start_cp;
 		float coh;
+		uint64_t observed = 0;
 		const uint64_t at = next_sf(*frame_start, 10, 0);
-		if (capture_sf(at, b, &start) != 0) continue;
+		if (capture_sf(at, b, &start, &observed) != 0) continue;
+		start_cp = start;
 		esp_sdr_dl_set_cfo(0.0f);
-		*precise = esp_sdr_dl_sync(b->words, (int)b->count, &fst, &sf, &coh, NULL) == 0 && sf == 0 &&
-			   coh >= 0.8f && abs(fst - start) < 40;
-		if (*precise) start = fst;
+		const bool synced = esp_sdr_dl_sync(b->words, (int)b->count, &fst, &sf, &coh, NULL) == 0;
+		const bool crs_sf0 = synced && sf == 0 && coh >= 0.4f && fst >= 0 && fst + 160 < (int)b->count;
+		*precise = crs_sf0 && coh >= 0.8f;
+		if (crs_sf0) start = esp_sdr_dl_refine_cp_status(b->words, (int)b->count, fst, 400, false, NULL);
 		else esp_sdr_dl_set_cfo(0.0f);
 		struct esp_sdr_mib mib;
-		const int mrc = esp_sdr_mib_decode(b->words, (int)b->count, start, &mib);
+		int mrc = esp_sdr_mib_decode(b->words, (int)b->count, start, &mib);
+		const float cfo_try = esp_sdr_dl_get_cfo();
+		const bool used_crs = crs_sf0 && mrc == 1;
+		if (mrc != 1 && crs_sf0 && start_cp != start) {
+			esp_sdr_dl_set_cfo(0.0f);
+			mrc = esp_sdr_mib_decode(b->words, (int)b->count, start_cp, &mib);
+			if (mrc == 1) {
+				start = start_cp;
+				*precise = false; /* the CRS start lost */
+			}
+		}
 		if (scan_diag)
 			P("diag   MIB try %d: sync %s (sf %d coherence %.2f, start %d vs %d), cfo %+.0f Hz, decode %d\n", attempt,
-			  *precise ? "precise" : "not used", sf, coh, fst, start, esp_sdr_dl_get_cfo(), mrc);
+			  used_crs || (crs_sf0 && mrc != 1) ? (*precise ? "precise" : "crs") : "not used", sf, coh, fst, start,
+			  cfo_try, mrc);
 		if (mrc != 1) continue;
-		*frame_start = at;
+		*frame_start = cycle_of_start(observed, start); /* SIB1 follows the MIB sample, also without CRS */
 		*cfo = esp_sdr_dl_get_cfo();
 		c->nprb = mib.nprb;
 		c->ports = mib.ports;
 		c->sfn = mib.sfn;
-		if (mib.nprb == 50 && mib.ports == 2 && esp_sdr_cell_regs_build(c->pci, mib.phich_res, mib.phich_ext) != 0)
+#if CONFIG_LTE_PHY_ANY_CELL
+		esp_sdr_dl_set_ports(mib.ports);
+		if (mib.nprb == 50 && mib.ports != 1 && esp_sdr_cell_regs_build(c->pci, mib.phich_res, mib.phich_ext) != 0)
 			return -EINVAL;
+		/* The 15/20 MHz decoder only with PSRAM: without it, its ~40 KB would come from internal RAM. */
+		if ((mib.nprb == 75 || mib.nprb == 100) && mib.ports != 1 &&
+		    (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) == 0 ||
+		     lte20_cell_set(c->pci, mib.ports, mib.phich_res, mib.phich_ext, mib.nprb) != 0))
+			c->sib1_no_mem = true;
+#endif
 		return 1;
 	}
 	return 0;
 }
 
+#if CONFIG_LTE_PHY_ANY_CELL /* else (the 20 MHz phone's search) up to the MIB: the 10 MHz SIB1 decoder is built for one cell */
 /* SIB1: subframe 5 of even frames. */
 static void read_sib1(struct cell *c, uint64_t frame_start, struct esp_sdr_rx_burst *b)
 {
 	const unsigned phase = (unsigned)(c->sfn % 2) * 10U + 5U;
 	for (int attempt = 0; attempt < 8 && !c->sib1; attempt++) {
 		int start;
-		if (capture_sf(next_sf(frame_start, 20, phase), b, &start) != 0) continue;
+		if (capture_sf(next_sf(frame_start, 20, phase), b, &start, NULL) != 0) continue;
+		const int start_cp = start;
+		int fst = -1, sf = -1;
+		float coh = 0;
+		const float cfo_was = esp_sdr_dl_get_cfo();
+		esp_sdr_dl_set_cfo(0.0f);
+		const bool crs_sf5 = esp_sdr_dl_sync(b->words, (int)b->count, &fst, &sf, &coh, NULL) == 0 &&
+				     sf == 5 && coh >= 0.4f && fst >= 0 && fst + 160 < (int)b->count;
+		if (crs_sf5) start = esp_sdr_dl_refine_cp_status(b->words, (int)b->count, fst, 400, false, NULL);
+		else esp_sdr_dl_set_cfo(cfo_was);
 		uint8_t payload[128];
-		const int len = esp_sdr_si_from_capture(b->words, (int)b->count, start, 5, payload, sizeof(payload));
-		c->sib1 = len > 0 && sib1_cell(payload, len, &c->si) == 0;
+		int len = esp_sdr_si_from_capture(b->words, (int)b->count, start, 5, payload, sizeof(payload));
+		if (len <= 0 && crs_sf5 && start != start_cp) {
+			esp_sdr_dl_set_cfo(cfo_was);
+			len = esp_sdr_si_from_capture(b->words, (int)b->count, start_cp, 5, payload, sizeof(payload));
+		}
+		const int parsed = len > 0 ? sib1_cell(payload, len, &c->si) : -1;
+		if (scan_diag) {
+			int cfi = 0;
+			float pcfich = 0;
+			(void)esp_sdr_pcfich(b->words, (int)b->count, start, 5, &cfi, &pcfich);
+			P("diag   SIB1 10 MHz try %d: %d (start %d, CFI %d, PCFICH %.2f, sf %d coh %.2f)\n",
+			  attempt, len, start, cfi, pcfich, sf, coh);
+		}
+		c->sib1 = parsed == 0;
 	}
 }
+
+/* SIB1 of a 15 or 20 MHz cell: lte20's 40 MS/s subframe capture, timed from the MIB's frame (its first capture finds the
+ * pipeline offset and the offset left), then its control region and PDSCH. TDD: subframe 5's PHICH size (36.211 table
+ * 6.9-1's m_i: 2 in UL/DL configuration 0, 1 in 6, else 0) is in SIB1 itself, so the tries go through m_i 0, 2, 1. */
+static void read_sib1_20(struct cell *c, uint64_t frame_start, float cfo, bool tdd)
+{
+	static const int8_t tdd_m[3] = {0, 2, 1};
+	for (int attempt = 0; attempt < (tdd ? 9 : 8) && !c->sib1; attempt++) {
+		const int m = tdd_m[attempt % 3];
+		if (tdd && lte20_cell_set_tdd(true, m) != 0) break;
+		/* Fresh each time: lte20 keeps the offset of its first lock, and a wrong one spoiled all the tries. */
+		struct lte20_cell cell = {
+			.ref_cycle = frame_start, .sfn0 = (uint16_t)c->sfn, .cfo_hz = cfo, .synced = true,
+			.rate_q16 = (int32_t)(((int64_t)esp_sdr_get_freq_corr_ppb() * (int64_t)LTE20_SF_CYCLES * 65536) /
+					      1000000000),
+		};
+		const uint32_t sf = lte20_rx_next(&cell, 20, (unsigned)(c->sfn % 2) * 10U + 5U, 2000);
+		struct lte20_control control = {0};
+		uint8_t payload[256];
+		const int len = lte20_rx_block(&cell, sf, 0xffff, payload, sizeof(payload), &control);
+		if (scan_diag) {
+			P("diag   SIB1 20 MHz try %d: %d (CFI %d, PCFICH %.2f, SNR %.1f dB)", attempt, len, control.cfi,
+			  control.pcfich_quality, control.snr_db);
+			if (tdd) P(" TDD m_i %d", m);
+			P("\n");
+		}
+		c->sib1 = len > 0 && sib1_cell(payload, len, &c->si) == 0;
+		if (c->sib1 && tdd && scan_diag && c->si.tdd_config >= 0) {
+			static const int8_t m_sf5[7] = {2, 0, 0, 0, 0, 0, 1};
+			P("diag   SIB1: TDD configuration %d (subframe 5 m_i %d%s), special subframes %d\n", c->si.tdd_config,
+			  m_sf5[c->si.tdd_config], m_sf5[c->si.tdd_config] == m ? ", as decoded" : ", decoded with another",
+			  c->si.tdd_ssp);
+		}
+		if (len == -ENOMEM) {
+			c->sib1_no_mem = true;
+			break;
+		}
+	}
+	if (tdd) (void)lte20_cell_set_tdd(false, 1);
+}
+
+/* Diagnostic: decode the MIB in several consecutive frames and print the SFN sequence (does the tower's SFN
+ * advance? a live-PBCH tower counts; a pinned one repeats 0). frame_start is subframe 0 of some frame. */
+static void read_sfn_diag(struct cell *c, uint64_t frame_start, struct esp_sdr_rx_burst *b)
+{
+	P("diag   SFN seq:");
+	for (int i = 0; i < 12; i++) {
+		int start;
+		if (capture_sf(next_sf(frame_start + (uint64_t)i * 10U * cyc_ms, 10, 0), b, &start, NULL) != 0) { P(" x"); continue; }
+		esp_sdr_dl_set_cfo(0.0f);
+		struct esp_sdr_mib mib;
+		if (esp_sdr_mib_decode(b->words, (int)b->count, start, &mib) == 1) P(" %d", mib.sfn);
+		else P(" -");
+	}
+	P("\n");
+	(void)c;
+}
+
+/* Diagnostic: the NoModem tower's SIB2 (subframe 0 of every frame; a real cell's SI window differs). */
+static void read_sib2_diag(struct cell *c, uint64_t frame_start, struct esp_sdr_rx_burst *b)
+{
+	for (int attempt = 0; attempt < 4; attempt++) {
+		int start;
+		if (capture_sf(next_sf(frame_start, 10, 0), b, &start, NULL) != 0) continue;
+		uint8_t payload[128];
+		const int len = esp_sdr_si_from_capture(b->words, (int)b->count, start, 0, payload, sizeof(payload));
+		struct esp_sdr_sib2_rach r;
+		const int prc = len > 0 ? esp_sdr_sib2_parse(payload, (size_t)len, &r) : -1;
+		P("diag   SIB2 try %d (sf 0): si %d, parse %d", attempt, len, prc);
+		if (prc == 0)
+			P(": prach_index %u root %u zcz %u prach_rb %u n1pucch %u", r.prach_index, r.root, r.zcz, r.prach_rb,
+			  r.n1pucch);
+		P("\n");
+		if (prc == 0) break;
+	}
+	(void)c;
+}
+#endif
 
 /* The capture at 16 MS/s folds everything k * 16 MHz from the LO onto it: a strong cell 16, 32 or 48 MHz away shows
  * here with its own PCI (the front end's filter is wider). At 40 MS/s that cell folds to -16, -8 or +8 MHz instead:
@@ -219,13 +365,10 @@ static void read_sib1(struct cell *c, uint64_t frame_start, struct esp_sdr_rx_bu
 static bool real_cell(const struct cell *c)
 {
 	for (int k = 0; k < 2; k++) {
-		uint64_t at = c->t_pss - 150U * cyc_ms / 1000U; /* the PSS 150 us into the 409 us capture */
-		while (at < sdr_cycles64() + 2U * cyc_ms) at += 5U * cyc_ms;
-		const int64_t lead_us = (int64_t)(at - sdr_cycles64()) / 240 - 1000;
-		if (lead_us > 0) sdr_sleep_us((uint32_t)lead_us);
 		struct esp_sdr_rx_burst b;
 		uint64_t t0;
-		const int rc = esp_sdr_rx_capture_at(ESP_SDR_RATE_40MSPS, burst_n, &b, at, 3000, &t0);
+		/* The PSS 150 us into the 409 us capture. */
+		const int rc = scan_capture(ESP_SDR_RATE_40MSPS, c->t_pss - 150U * cyc_ms / 1000U, 5, 0, &b, &t0);
 		const float m = rc ? 0.0f : cs_pss_peak(g_x0, cs_decimate_by(b.words, (int)b.count, 40, 0, g_x0),
 							c->pci % 3, c->cfo_hz);
 		if (scan_diag) P("diag   PCI %d at 40 MS/s: capture %d, pss %.3f\n", c->pci, rc, m);
@@ -237,21 +380,45 @@ static bool real_cell(const struct cell *c)
 	return false;
 }
 
-/* A new cell found at the tuned point: null its offset (crystal), MIB, then SIB1 (10 MHz, 2 ports). */
+/* Subframe 0's start from the PSS: FDD's PSS ends slot 0 of subframe 0 (5); TDD's is symbol 2 of subframe 1 (6).
+ * t_pss counts from the capture's cycle stamp; its samples start rx_bias_cycles later (as in cycle_of_start). */
+static uint64_t frame_start_of(const struct cell *c)
+{
+	const uint64_t pss = c->t_pss + rx_bias_cycles;
+	if (c->layout == CS_TDD_NORMAL) return pss - pss_in_sf_tdd - (uint64_t)(c->sf + 1) * cyc_ms;
+	return pss - pss_in_sf - (uint64_t)c->sf * cyc_ms;
+}
+
+/* A new cell found at the tuned point: null its offset (crystal), MIB, then SIB1 (10, 15 or 20 MHz, 2 or 4 ports).
+ * TDD (normal CP): its PBCH sits where FDD's does (subframe 0, slot 1, symbols 0-3) and subframe 0 is always downlink,
+ * so the MIB needs only the frame timing. SIB1 (subframe 5, always downlink): 15 and 20 MHz cells, with lte20's TDD
+ * rules (PHICH size, DCI 1A, PSS/SSS REs); 10 MHz TDD cells not yet. */
 static void details(struct cell *c)
 {
-	if (c->layout != CS_FDD_NORMAL) return;
+	if (c->layout != CS_FDD_NORMAL && c->layout != CS_TDD_NORMAL) return;
+	const bool tdd = c->layout == CS_TDD_NORMAL;
 	const int32_t ppb_was = esp_sdr_get_freq_corr_ppb(), ppb = ppb_for(ppb_was, c->cfo_hz, c->khz);
 	if (esp_sdr_set_freq_corr_ppb(ppb) != 0) goto out;
 	sdr_sleep_ms(2);
 	esp_sdr_dl_set_pci(c->pci);
-	uint64_t frame_start = c->t_pss - pss_in_sf - (uint64_t)c->sf * cyc_ms;
+	uint64_t frame_start = frame_start_of(c);
 	struct esp_sdr_rx_burst b;
 	float cfo = 0;
-	if (read_mib(c, &frame_start, &b, &cfo, &c->xtal_ok) == 1) {
+	bool precise = false;
+	const int rc = read_mib(c, &frame_start, &b, &cfo, &precise);
+	if (scan_mib_result(c, rc, precise)) {
 		c->ppb = ppb_for(ppb, cfo, c->khz);
 		c->cfo_hz = (float)(ppb_was - c->ppb) * hz_of(c->khz) * 1e-9f; /* the precise offset at the scan's value */
-		if (c->nprb == 50 && c->ports == 2) read_sib1(c, frame_start, &b);
+		if (c->xtal_ok && esp_sdr_set_freq_corr_ppb(c->ppb) == 0) sdr_sleep_ms(2);
+#if CONFIG_LTE_PHY_ANY_CELL
+		if (c->nprb == 50 && c->ports != 1 && !tdd) {
+			esp_sdr_dl_set_cfo(c->xtal_ok ? 0.0f : cfo);
+			read_sib1(c, frame_start, &b);
+			if (scan_diag && c->sib1) read_sib2_diag(c, frame_start, &b);
+		} else if ((c->nprb == 75 || c->nprb == 100) && c->ports != 1 && !c->sib1_no_mem)
+			read_sib1_20(c, frame_start, c->xtal_ok ? 0.0f : cfo, tdd);
+		if (scan_diag) read_sfn_diag(c, frame_start, &b);
+#endif
 	}
 out:
 	(void)esp_sdr_set_freq_corr_ppb(ppb_was);
@@ -276,7 +443,7 @@ static bool scan_stop(int32_t khz, int n, int max)
 	return true;
 }
 
-int scan_run(const int32_t (*ranges)[2], int nranges, int shifts, struct cell *out, int max)
+int scan_run(const int32_t (*ranges)[2], int nranges, int step, int shifts, struct cell *out, int max)
 {
 	const int64_t t = esp_timer_get_time();
 	int n = 0, points = 0, unreachable = 0, uncaptured = 0;
@@ -286,14 +453,16 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int shifts, struct cell *o
 	for (int r = 0; r < nranges && !stopped; r++) {
 		P("scan: %ld.%ld - %ld.%ld MHz\n", (long)(ranges[r][0] / 1000), (long)(ranges[r][0] % 1000 / 100),
 		  (long)(ranges[r][1] / 1000), (long)(ranges[r][1] % 1000 / 100));
-		for (int32_t khz = ranges[r][0]; khz <= ranges[r][1]; khz += 100, points++) {
+		for (int32_t khz = ranges[r][0]; khz <= ranges[r][1]; khz += step, points++) {
 			if ((stopped = scan_stop(khz, n, max))) break;
-			if (tune_khz(khz) != 0) {
+			if (scan_tune(khz) != 0) {
 				unreachable++;
 				continue;
 			}
 			struct cell found[6];
-			const int k = pss_round(shifts, found, 6);
+			unclear = false;
+			int k = pss_round(shifts, found, 6);
+			if (k == 0 && unclear) k = pss_round(shifts, found, 6);	/* one SSS alone misses 1 cell in 8 */
 			if (k < 0) uncaptured++; /* the radio gave no burst: this point was not searched */
 			for (int i = 0; i < k && n < max; i++) {
 				/* A cell far off the LO shows at two raster points: the one nearer its offset 0 stays. */
@@ -334,7 +503,7 @@ int scan_xtal_measure(const struct cell *cells, int n, int32_t *ppb, int *which)
 	if (best < 0) return -1;
 	*which = best;
 	struct cell c = cells[best];
-	if (tune_khz(c.khz) != 0) return -1;
+	if (scan_tune(c.khz) != 0) return -1;
 	int32_t v[4];
 	int got = 0;
 	for (int k = 0; k < 6 && got < 4; k++) {
@@ -360,7 +529,7 @@ int scan_xtal_measure(const struct cell *cells, int n, int32_t *ppb, int *which)
 
 void scan_lock(int32_t khz, int pci, int shifts)
 {
-	if (tune_khz(khz) != 0) {
+	if (scan_tune(khz) != 0) {
 		P("lock: %ld kHz is out of the radio's range\n", (long)khz);
 		return;
 	}
@@ -394,7 +563,12 @@ void scan_lock(int32_t khz, int pci, int shifts)
 }
 
 /* SIB1's band, or the frequency's (no SIB1, or SIB1's 64: a band above 64). */
-static int band_of(const struct cell *c) { return c->sib1 && c->si.band < 64 ? c->si.band : c->band; }
+static int band_of(const struct cell *c)
+{
+	if (c->sib1 && c->si.band < 64) return c->si.band;		/* what the cell says */
+	if (c->layout >= CS_TDD_NORMAL) return scan_band_tdd(c->khz);	/* the frequency's TDD band */
+	return c->band;
+}
 
 static void plmns(const struct cell *c, char *s, size_t size)
 {
@@ -410,19 +584,25 @@ void scan_print(const struct cell *c, int n)
 	const struct cell *const base = c;
 	P("\n   MHz   band  PCI  type  width   ports  signal (dB, relative)  SNR (dB)  details\n");
 	for (int i = 0; i < n; i++, c++) {
-		char details[96] = "";
-		if (c->layout >= CS_TDD_NORMAL) snprintf(details, sizeof(details), "TDD: not supported");
+		char details[160] = ""; /* PLMNs (63), TAC, cell, barred, TDD config */
+		if (c->layout == CS_TDD_EXT) snprintf(details, sizeof(details), "TDD extended CP: not supported");
 		else if (c->layout == CS_FDD_EXT) snprintf(details, sizeof(details), "extended CP: not supported");
 		else if (!c->nprb) snprintf(details, sizeof(details), "no MIB (weak?)");
+		else if (c->layout == CS_TDD_NORMAL && !c->sib1 && c->nprb == 50)
+			snprintf(details, sizeof(details), "TDD: SIB1 of 10 MHz TDD cells not yet");
 		else if (c->sib1) {
-			char p[64];
+			char p[64], tdd[40] = "";
 			plmns(c, p, sizeof(p));
-			snprintf(details, sizeof(details), "PLMN %s TAC %u cell %u%s", p, c->si.tac, c->si.cell_id,
-				 c->si.barred ? " barred" : "");
-		} else if (c->nprb != 50) {
-			snprintf(details, sizeof(details), "details: 10 MHz cells only for now");
-		} else if (c->ports != 2) {
-			snprintf(details, sizeof(details), "details: 2-port cells only for now");
+			if (c->si.tdd_config >= 0)
+				snprintf(tdd, sizeof(tdd), " TDD config %d/%d", c->si.tdd_config, c->si.tdd_ssp);
+			snprintf(details, sizeof(details), "PLMN %s TAC %u cell %u%s%s", p, c->si.tac, c->si.cell_id,
+				 c->si.barred ? " barred" : "", tdd);
+		} else if (c->nprb != 50 && c->nprb != 75 && c->nprb != 100) {
+			snprintf(details, sizeof(details), "details: 10, 15 and 20 MHz cells only for now");
+		} else if (c->sib1_no_mem) {
+			snprintf(details, sizeof(details), "details: 15/20 MHz cells need a board with PSRAM");
+		} else if (c->ports == 1) {
+			snprintf(details, sizeof(details), "details: 2- and 4-port cells only for now");
 		} else {
 			snprintf(details, sizeof(details), "no SIB1 (weak?)");
 		}
@@ -448,6 +628,8 @@ void scan_print(const struct cell *c, int n)
 			       (long)x->ppb);
 		if (x->sib1) P(",\"plmn\":[%s],\"tac\":%u,\"cell_id\":%u,\"barred\":%s", p, x->si.tac, x->si.cell_id,
 			       x->si.barred ? "true" : "false");
+		if (x->sib1 && x->si.tdd_config >= 0)
+			P(",\"tdd_config\":%d,\"tdd_ssp\":%d", x->si.tdd_config, x->si.tdd_ssp);
 		P("}\n");
 	}
 }

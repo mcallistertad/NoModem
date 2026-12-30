@@ -1,0 +1,77 @@
+menu "LTE cell and board"
+
+    choice LTE_RADIO
+        prompt "The radio behind the network interface"
+        default LTE_RADIO_4G
+        help
+            Which phone lte_netif runs. The app also names the radio's component in REQUIRES: nr_ue for 5G, umts_ue for 3G.
+
+        config LTE_RADIO_4G
+            bool "4G"
+        config LTE_RADIO_5G
+            bool "5G (components/modem/nr_ue, work in progress)"
+        config LTE_RADIO_3G
+            bool "3G (components/modem/umts_ue, work in progress)"
+    endchoice
+
+    config LTE_CELL_20MHZ
+        bool "The cell is 20 MHz wide (no: 10 MHz)"
+        depends on LTE_RADIO_4G
+        default n
+        help
+            A build signs in to cells of one width. 20 MHz also needs the project settings of
+            components/modem/lte_netif/sdkconfig.lte20 (apps/lte_sockets: LTE_CELL_20MHZ=1 in the environment
+            does it all).
+
+    config LTE_CELL_DL_MHZ
+        int "Cell: downlink frequency (MHz)"
+        default 0 if !LTE_RADIO_4G || LTE_CELL_20MHZ
+        default 2140
+        help
+            10 MHz: the one cell of this build (FDD). The defaults are a made-up example cell; yours:
+            docs/getting-started.md, "Your cell". 20 MHz: the cell to sign in to, 0: the board looks for the
+            cells of LTE_CELL_JOIN_KHZ by itself.
+
+    config LTE_CELL_JOIN_KHZ
+        string "20 MHz cells the board may join when it finds them (downlink kHz, comma separated)"
+        depends on LTE_CELL_20MHZ
+        default ""
+        help
+            With no cell named the board looks for cells by itself; it signs in only to those listed here (cells
+            you may use). Empty: to none, it only prints the ones it finds.
+
+    config LTE_CELL_UL_MHZ
+        int "10 MHz cell: uplink frequency (MHz)"
+        default 1950
+
+    config LTE_CELL_PCI
+        int "Cell number (PCI; -1: found on the chip)"
+        range -1 503
+        default -1
+        help
+            Pin the phone to this cell: another one on the frequency is never joined, however strong, neither at the
+            sign-in nor at a re-join or a new sync. The cell not heard: the phone does not transmit.
+
+    config LTE_BOARD_XTAL_PPB
+        int "Board: crystal correction (parts per billion, 0: auto)"
+        default 0
+        help
+            How far this board's 40 MHz crystal is off, measured against the cell (getting started,
+            "Crystal correction"). A wrong value shifts the transmit timing and frequency; sign-ins then fail.
+            0 (the default): auto, the value apps/cell_scan measured and stored on this board (none stored: 0).
+
+    config LTE_BOARD_PRACH_BIAS_HZ
+        int "Board: preamble frequency bias (Hz)"
+        default 0
+        help
+            Added to the preamble's frequency correction. The uplink follows the downlink and the PLL's whole-kHz
+            steps are taken into account, so 0 fits any board; only for a transmitter measured to be off.
+
+    config LTE_BOARD_PUSCH_BIAS_HZ
+        int "Board: uplink data frequency bias (Hz)"
+        default 0
+        help
+            Added to the uplink data's frequency correction. The uplink follows the downlink and the PLL's whole-kHz
+            steps are taken into account, so 0 fits any board; only for a transmitter measured to be off.
+
+endmenu

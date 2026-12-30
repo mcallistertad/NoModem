@@ -1,0 +1,786 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+#include "s3_lte_attach.h"
+#include "s3_lte_dl.h"
+#include "s3_lte_sec.h"
+
+#include <errno.h>
+#include <string.h>
+
+/* The RRCConnectionSetupComplete with a NAS message as SRB1's first PDCP PDU. Returns its size or -errno. */
+static int setup_complete(uint8_t transaction, uint8_t plmn_index, const uint8_t *nas, size_t size, uint8_t *pdcp, size_t capacity)
+{
+	if (transaction > 3) return -EINVAL;
+	if (capacity < size + 3 + 5) return -ENOSPC;
+	memset(pdcp, 0, size + 3 + 5);	/* PDCP sequence number 0, MAC-I 0 */
+	uint8_t *out = pdcp + 1;
+
+	/* UPER leaves the NAS length and octets one bit short of alignment; the final zero is padding. */
+	out[0] = 0x20U | (transaction << 1);
+	out[1] = (plmn_index - 1U) << 1;
+	out[2] = (size << 1) | (nas[0] >> 7);
+	for (size_t i = 1; i < size; i++) out[2 + i] = (nas[i - 1] << 1) | (nas[i] >> 7);
+	out[2 + size] = nas[size - 1] << 1;
+	return (int)size + 3 + 5;
+}
+
+int s3_lte_attach_srb1(const struct s3_lte_attach_request *request, uint8_t *pdcp, size_t capacity)
+{
+	const char *digit = request->imsi;
+	const size_t digits = strnlen(digit, 16);
+	if (digits < 6 || digits > 15 || strspn(digit, "0123456789") != digits) return -EINVAL;
+
+	enum { pdn_header = 4, pdn_at = 21 };
+	/* PCO (TS 24.008 10.5.6.3): PPP config protocol, DNS server IPv4 request. */
+	static const uint8_t pco_dns[] = {0x27, 4, 0x80, 0x00, 0x0d, 0x00};
+	/* No TMSI; SMS only; data centric (9.9.3.31, 9.9.3.0B, 9.9.3.44). */
+	static const uint8_t sms[] = {0x90, 0xf1, 0x5d, 1, 0x04};
+	uint8_t nas[pdn_at + sizeof(pco_dns) + sizeof(sms)] = {
+		0x07, 0x41, 0x71, /* Plain EPS Attach Request with no NAS key set. */
+		8, 0x01, 0, 0, 0, 0, 0, 0, 0, /* BCD IMSI, room for 15 digits. */
+		2, request->eea_algorithms, request->eia_algorithms,
+		0, 5, /* ESM container length. */
+		0x02, 0x01, 0xd0, 0x11, 0xd1, /* Initial IPv4 PDN with protected ESM info. */
+	};
+	size_t size = pdn_at + 1;
+	if (request->pdn_pco) {
+		/* No ESM information transfer flag: the DNS request goes in the PDN request. */
+		memcpy(nas + pdn_at, pco_dns, sizeof(pco_dns));
+		nas[pdn_at - pdn_header - 1] = pdn_header + sizeof(pco_dns);
+		size = pdn_at + sizeof(pco_dns);
+	}
+	if (request->texts) {
+		nas[2] = 0x72;
+		memcpy(nas + size, sms, sizeof(sms));
+		size += sizeof(sms);
+	}
+	/* TS 24.301 9.9.3.12: bit 4 marks an odd count, an even one ends in the filler 0xf. */
+	nas[3] = (uint8_t)(digits / 2 + 1);
+	nas[4] |= (uint8_t)((digit[0] - '0') << 4 | (digits % 2 ? 8 : 0));
+	for (unsigned i = 1; i < digits; i += 2) {
+		nas[5 + i / 2] = (uint8_t)((digit[i] - '0') | (i + 1 < digits ? digit[i + 1] - '0' : 0xf) << 4);
+	}
+	const size_t unused = 8U - nas[3];
+	memmove(nas + 12 - unused, nas + 12, size - 12);
+	size -= unused;
+	return setup_complete(request->transaction, request->plmn_index, nas, size, pdcp, capacity);
+}
+
+int s3_lte_service_srb1(struct s3_lte_nas_sec *sec, uint8_t transaction, uint8_t *pdcp, size_t capacity)
+{
+	/* Security header type 12, KSI and COUNT, the MAC's last two octets. */
+	uint8_t nas[4] = {0xc7, (uint8_t)(sec->ksi << 5 | (sec->ul_count & 31U))}, mac[4];
+
+	if (sec->state != S3_LTE_NAS_SEC_ACTIVE) return -EKEYREJECTED;
+	int ret = s3_lte_eia2(sec->k_int, sec->ul_count, S3_LTE_NAS_BEARER, S3_LTE_NAS_DIR_UL, nas, 16, mac);
+	if (ret != 0) return ret;
+	memcpy(nas + 2, mac + 2, 2);
+	sec->ul_count = (sec->ul_count + 1U) & 0xffffffU;
+	return setup_complete(transaction, 1, nas, sizeof(nas), pdcp, capacity);
+}
+
+enum { implicit_header = 1, am_header = 2, short_bsr_size = 2, srb1_lcid = 1 };
+
+static uint8_t tx_lcid(const struct s3_lte_srb1_tx *tx)
+{
+	return tx->lcid ? tx->lcid : srb1_lcid;
+}
+
+static uint8_t short_bsr(unsigned lcg, size_t queued_bytes)
+{
+	/* TS 36.321 table 6.1.3.1-1; the last level covers the largest SRB1 SDU plus its RLC header. */
+	static const uint8_t upper_bound[] = {0, 10, 12, 14, 17, 19, 22, 26, 31, 36,
+					     42, 49, 57, 67, 78, 91, 107, 125, 146, 171, 200};
+	unsigned index = 1;
+	while (index < sizeof(upper_bound) && queued_bytes > upper_bound[index]) index++;
+	return (lcg << 6) | index;
+}
+
+/* [padding] [BSR] one MAC SDU of n bytes on lcid [padding]. Returns where the SDU goes. */
+static int mac_single(uint8_t lcid, uint8_t buffer_status, size_t n, uint8_t *out, size_t block_size)
+{
+	enum { short_bsr_lcid = 29, padding_lcid = 31 };
+	bool bsr = buffer_status != 0;
+	size_t need = (bsr ? 2 : 0) + implicit_header + n;
+	if (block_size < need) return -ENOSPC;
+	size_t padding = block_size - need, at = 0;
+	if (padding <= 2) {
+		memset(out, 0x20 | padding_lcid, padding);
+		at = padding;
+		if (bsr) out[at++] = 0x20 | short_bsr_lcid;
+		out[at++] = lcid;
+	} else {
+		if (bsr) out[at++] = 0x20 | short_bsr_lcid;
+		out[at++] = 0x20 | lcid;
+		if (n > 127) out[at++] = (uint8_t)(0x80U | n >> 8);
+		out[at++] = (uint8_t)n;
+		out[at++] = padding_lcid;
+	}
+	if (bsr) out[at++] = buffer_status;
+	memset(out + at + n, 0, block_size - at - n);
+	return (int)at;
+}
+
+/* [padding] [BSR] one RLC AM data PDU [padding]: the BSR may come with padding (a tail STATUS behind short data).
+ * block->bytes, if any, must fit again. Returns the data bytes. */
+static int srb1_data(const struct s3_lte_srb1_tx *tx, const struct s3_lte_srb1_tb *block, uint8_t *out, size_t block_size)
+{
+	const size_t overhead = implicit_header + am_header + (block->buffer_status ? short_bsr_size : 0);
+	if (block->offset >= tx->length || tx->length > S3_LTE_SRB_PDU_BYTES) return -EINVAL;
+	if (block_size <= overhead) return -ENOSPC;
+
+	const size_t remaining = tx->length - block->offset, available = block_size - overhead;
+	if (block->bytes > available || block->bytes > remaining) return -EMSGSIZE;
+	const size_t count = block->bytes ? block->bytes : remaining < available ? remaining : available;
+	const int at = mac_single(tx_lcid(tx), block->buffer_status, am_header + count, out, block_size);
+	if (at < 0) return at;
+
+	uint8_t *rlc = out + at;
+	/* RLC AM data PDU, ten-bit SN, poll at the SDU end; FI gives the SDU boundaries. */
+	rlc[0] = 0x80U | (count == remaining ? 0x20U : 0x08U) | (block->offset != 0 ? 0x10U : 0) | (block->sequence >> 8);
+	rlc[1] = (uint8_t)block->sequence;
+	memcpy(rlc + am_header, tx->pdcp + block->offset, count);
+	return count;
+}
+
+/* [padding] [BSR] SRB1 control PDU [padding]. Returns 0 bytes of PDCP data. */
+static int srb1_control(const struct s3_lte_srb1_tx *tx, const struct s3_lte_srb1_tb *block,
+			uint8_t *out, size_t block_size)
+{
+	if (block->pad) {
+		/* MAC padding only: one padding subheader (LCID 31, E = 0), then padding (36.321 6.1.2). */
+		memset(out, 0, block_size);
+		out[0] = 31;
+		return 0;
+	}
+	if (block->bsr_only) {
+		/* The short BSR alone, then padding (TS 36.321 6.1.2). */
+		enum { bsr_lcid = 29, pad_lcid = 31 };
+		if (block_size < 2) return -ENOSPC;
+		size_t pad = block_size - 2, at = 0;
+		memset(out, 0, block_size);
+		while (pad <= 2 && at < pad) out[at++] = 0x20 | pad_lcid;
+		out[at++] = (pad > 2 ? 0x20 : 0) | bsr_lcid;
+		if (pad > 2) out[at++] = pad_lcid;
+		out[at] = block->buffer_status;
+		return 0;
+	}
+	const int at = mac_single(tx->control_lcid ? tx->control_lcid : tx_lcid(tx), block->buffer_status, tx->control_size, out, block_size);
+	if (at < 0) return at;
+	memcpy(out + at, tx->control, tx->control_size);
+	return 0;
+}
+
+/* RLC AM retransmission (s3_lte_rlc_retx) */
+
+enum { segment_header = 4, rlc_pdu_max = am_header + S3_LTE_SRB_PDU_BYTES };
+
+static size_t retx_queued(const struct s3_lte_rlc_retx *r)
+{
+	size_t n = 0;
+	for (unsigned i = 0; i < r->queued; i++) n += r->queue[i].end - r->queue[i].so;
+	return n;
+}
+
+/* A new block from the queue head: the whole AMD PDU if it fits (RF = 0), else a segment; a BSR if more stays. */
+static int retx_fill(const struct s3_lte_srb1_tx *tx, struct s3_lte_srb1_tb *block, size_t size)
+{
+	const struct s3_lte_rlc_retx *r = tx->retx;
+	const unsigned k = (r->queue[0].sn - r->first_sn) & 1023U;
+	const unsigned begin = r->start[k], length = r->start[k + 1] - begin;
+	const unsigned so = r->queue[0].so, left = r->queue[0].end - so;
+	const size_t total = retx_queued(r);
+	size_t room = size > implicit_header ? size - implicit_header : 0;
+	size_t header = so == 0 && left == length && room >= am_header + left ? am_header : segment_header;
+	if (room < header + 1) return -ENOSPC;
+	size_t count = room - header < left ? room - header : left;
+	uint8_t bsr = 0;
+	if (total > count && room >= segment_header + short_bsr_size + 1) {
+		room -= short_bsr_size;
+		if (room < am_header + left) header = segment_header;
+		count = room - header < left ? room - header : left;
+		bsr = short_bsr(tx->logical_channel_group, total - count + segment_header);
+	}
+	if (count > rlc_pdu_max - header) count = rlc_pdu_max - header;
+	block->offset = (uint16_t)(begin + so);
+	block->bytes = (uint16_t)count;
+	block->so = (uint8_t)so;
+	block->buffer_status = bsr;
+	block->resend = S3_LTE_RLC_RESEND | S3_LTE_RLC_RESEND_NEW |
+			(header == segment_header ? S3_LTE_RLC_RESEND_SEGMENT : 0) |
+			(so + count == length ? S3_LTE_RLC_RESEND_LSF : 0) |
+			(total == count && tx->submitted >= tx->length ? S3_LTE_RLC_RESEND_POLL : 0);
+	return 0;
+}
+
+/* The block's AMD PDU (RF = 0) or segment (RF = 1, LSF, 15-bit SO), built from the block alone so HARQ
+ * retransmissions repeat it (36.322 6.2.1.4/6.2.1.5, 6.2.2.6). Returns the data bytes. */
+static int retx_build(const struct s3_lte_srb1_tx *tx, const struct s3_lte_srb1_tb *block,
+		      uint8_t *out, size_t block_size)
+{
+	const bool segment = block->resend & S3_LTE_RLC_RESEND_SEGMENT;
+	/* Offsets below retx->base belong to the previous SDU (prev). */
+	const unsigned base = tx->retx ? tx->retx->base : 0U;
+	const bool prev = block->offset < base;
+	const uint8_t *sdu = prev ? tx->retx->prev : tx->pdcp;
+	const size_t length = prev ? base : tx->length, offset = prev ? block->offset : block->offset - base;
+	const size_t header = segment ? segment_header : am_header, end = offset + block->bytes;
+	if (!sdu || !block->bytes || end > length || header + block->bytes > rlc_pdu_max) return -EINVAL;
+	int at = mac_single(tx_lcid(tx), block->buffer_status, header + block->bytes, out, block_size);
+	if (at < 0) return at;
+	uint8_t *pdu = out + at;
+	pdu[0] = 0x80U | (segment ? 0x40U : 0) | (block->resend & S3_LTE_RLC_RESEND_POLL ? 0x20U : 0) |
+		 (offset ? 0x10U : 0) | (end < length ? 0x08U : 0) | (block->sequence >> 8);
+	pdu[1] = (uint8_t)block->sequence;
+	if (segment) {
+		pdu[2] = block->resend & S3_LTE_RLC_RESEND_LSF ? 0x80U : 0;
+		pdu[3] = block->so;
+	}
+	memcpy(pdu + header, sdu + offset, block->bytes);
+	return block->bytes;
+}
+
+static void retx_record(struct s3_lte_rlc_retx *r, const struct s3_lte_srb1_tb *block)
+{
+	unsigned k = (block->sequence - r->first_sn) & 1023U;
+	if (k != r->pdus || k >= S3_LTE_RLC_RETX_PDUS) return;
+	r->start[k] = (uint8_t)(r->base + block->offset);
+	r->start[k + 1] = (uint8_t)(r->base + block->offset + block->bytes);
+	r->pdus = (uint8_t)(k + 1U);
+}
+
+static void retx_commit(struct s3_lte_rlc_retx *r, const struct s3_lte_srb1_tb *block)
+{
+	if (!r->queued || r->queue[0].sn != block->sequence || r->queue[0].so != block->so) return;
+	r->queue[0].so = (uint8_t)(r->queue[0].so + block->bytes);
+	if (r->queue[0].so < r->queue[0].end) return;
+	r->queued--;
+	memmove(r->queue, r->queue + 1, r->queued * sizeof(r->queue[0]));
+}
+
+void s3_lte_srb1_resend_arm(struct s3_lte_srb1_tx *tx, bool armed)
+{
+	struct s3_lte_rlc_retx *r = tx->retx;
+	if (!r) return;
+	size_t queued = retx_queued(r);
+	if (armed && !r->armed) {
+		r->debit = (uint16_t)(queued < tx->acknowledged ? queued : tx->acknowledged);
+		tx->acknowledged -= r->debit;
+	} else if (!armed && r->armed) {
+		tx->acknowledged += queued < r->debit ? queued : r->debit;
+		r->debit = 0;
+	}
+	r->armed = armed;
+}
+
+int s3_lte_rlc_retx_queue(struct s3_lte_rlc_retx *r, unsigned sn, unsigned k, unsigned so, unsigned end, bool poll)
+{
+	bool waiting = false;
+	for (unsigned q = 0; q < r->queued; q++) waiting |= r->queue[q].sn == sn && r->queue[q].end == end;
+	/* reply_watch polls are outside the budget of real NACKs. */
+	const bool max = !poll && r->count[k] >= S3_LTE_RLC_MAX_RETX;
+	if (waiting || (!max && r->queued == S3_LTE_RLC_RETX_QUEUE)) return -1;
+	if (max) return 0;
+	r->count[k] += !poll;
+	r->queue[r->queued].sn = (uint16_t)sn;
+	r->queue[r->queued].so = (uint8_t)so;
+	r->queue[r->queued].end = (uint8_t)end;
+	r->queued++;
+	return 1;
+}
+
+void s3_lte_rlc_retx_status(struct s3_lte_rlc_retx *r, const struct s3_lte_rlc_status *status, unsigned delta)
+{
+	for (unsigned i = 0; i < status->nacks; i++) {
+		const unsigned k = (status->nack_sn[i] - r->first_sn) & 1023U;
+		if (k >= r->pdus) continue;	/* Not one of ours, or not sent */
+		const unsigned length = r->start[k + 1] - r->start[k];
+		unsigned so = 0, end = length;
+		if (status->segment[i]) {
+			so = status->so_start[i];
+			if (status->so_end[i] != 0x7fffU && status->so_end[i] + 1U < end) end = status->so_end[i] + 1U;
+		}
+		if (so >= end) continue;
+		const unsigned at = r->status_at;
+		if (at && delta + 1U != at && delta + 1U < at + S3_LTE_RLC_RETX_HOLDOFF_MS) continue;
+		if (s3_lte_rlc_retx_queue(r, status->nack_sn[i], k, so, end, false) >= 0) {
+			r->status_at = (uint16_t)(delta + 1U);
+		}
+	}
+}
+
+/* Owed under its SN: flushed by a knock, or a guessed copy with no credit. */
+static bool srb1_owed(const struct s3_lte_srb1_tb *block)
+{
+	return block->ndi == S3_LTE_SRB1_NDI_FLUSHED || (block->owed && !block->acknowledged);
+}
+
+static int srb1_flushed(const struct s3_lte_srb1_tx *tx, unsigned skip)
+{
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		if (i != skip && srb1_owed(&tx->harq[i])) return (int)i;
+	}
+	return -1;
+}
+
+static int srb1_empty(const struct s3_lte_srb1_tx *tx, unsigned skip)
+{
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		if (i != skip && !tx->harq[i].transmissions) return (int)i;
+	}
+	return -1;
+}
+
+static bool control_deferred(const struct s3_lte_srb1_tx *tx)
+{
+	return tx->control_pending && tx->control_last &&
+	       (tx->submitted < tx->length || srb1_flushed(tx, S3_LTE_FDD_UL_HARQ_PROCESSES) >= 0 ||
+		(tx->retx && tx->retx->armed && tx->retx->queued));
+}
+
+int s3_lte_srb1_prepare(const struct s3_lte_srb1_tx *tx, unsigned process, unsigned ndi,
+		       int dci_rv, uint8_t *mac, size_t size, struct s3_lte_srb1_tb *block)
+{
+	static const uint8_t rv_of_irv[] = {0, 2, 3, 1};
+	static const uint8_t irv_of_rv[] = {0, 3, 1, 2};
+	if (process >= S3_LTE_FDD_UL_HARQ_PROCESSES || ndi > 1 || size > UINT16_MAX ||
+	    dci_rv < S3_LTE_SRB1_RV_NONADAPTIVE || dci_rv > 3 ||
+	    tx->logical_channel_group > 3 || tx_lcid(tx) > 10) return -EINVAL;
+	const struct s3_lte_srb1_tb *previous = &tx->harq[process];
+	/* The BSR alone (bsr_only: nothing else fits the grant) goes even before a STATUS. */
+	const bool deferred = control_deferred(tx), control = tx->control_pending && !deferred && !tx->bsr_only;
+	/* The resume's STATUS goes first even on a flushed block's process (that block moves to an empty one). */
+	const bool status_first = ((control && tx->tail_again) || tx->bsr_only) && srb1_owed(previous) &&
+				  srb1_empty(tx, process) >= 0;
+	if (previous->stale && ndi == previous->ndi) return -ENODATA;
+	if (previous->transmissions && ndi == previous->ndi) {
+		if (previous->pad && !tx->pad) return -ENODATA;
+		if (previous->size != size) return -EMSGSIZE;
+		if (previous->transmissions >= S3_LTE_SRB1_MAX_HARQ_TX) return -ETIMEDOUT;
+		*block = *previous;
+		block->owed = false;	/* Back in the eNodeB's HARQ; its feedback decides */
+		/* A retransmission on a DCI takes the grant's RV. */
+		if (dci_rv >= 0) block->irv = irv_of_rv[dci_rv];
+	} else if (dci_rv == S3_LTE_SRB1_RV_NONADAPTIVE) {
+		return -EINVAL; /* A nonadaptive transmission needs a stored block. */
+	} else if (previous->transmissions && !previous->acknowledged && !previous->control &&
+		   !status_first) {
+		/* A new TB: re-offer the unconfirmed RLC PDU under its original SN so RLC can deduplicate it. */
+		*block = (struct s3_lte_srb1_tb){
+			.offset = previous->offset, .sequence = previous->sequence,
+			.size = size, .bytes = previous->bytes, .ndi = ndi,
+			.resend = previous->resend & (uint8_t)~S3_LTE_RLC_RESEND_NEW,
+			.so = previous->so,
+		};
+	} else if (control || tx->bsr_only ||
+		   (!deferred && previous->transmissions && !previous->acknowledged && !previous->pad &&
+		    !previous->bsr_only)) {
+		/* The control PDU in a block of its own with a BSR. */
+		*block = (struct s3_lte_srb1_tb){
+			.offset = tx->submitted, .sequence = tx->next_sequence, .size = size,
+			.ndi = ndi, .control = true, .bsr_only = tx->bsr_only,
+		};
+		/* This one reports every byte owed (a STATUS ACK may have zeroed the report and stopped the grants). */
+		if (block->bsr_only) (void)s3_lte_srb1_pending(tx, &block->buffer_status);
+		if (tx->report_buffer && tx->submitted < tx->length && !block->bsr_only && !tx->tail_again) {
+			block->buffer_status = short_bsr(tx->logical_channel_group,
+							 tx->length - tx->submitted + am_header);
+		}
+	} else if (srb1_flushed(tx, process) >= 0) {
+		const struct s3_lte_srb1_tb *old = &tx->harq[srb1_flushed(tx, process)];
+		*block = (struct s3_lte_srb1_tb){
+			.offset = old->offset, .sequence = old->sequence, .size = size, .bytes = old->bytes,
+			.ndi = ndi, .resend = old->resend & (uint8_t)~S3_LTE_RLC_RESEND_NEW, .so = old->so,
+		};
+	} else if (tx->retx && tx->retx->armed && tx->retx->queued) {
+		/* RLC retransmission: after a control PDU, before new data (36.322 5.2.1). */
+		*block = (struct s3_lte_srb1_tb){.sequence = tx->retx->queue[0].sn, .size = size, .ndi = ndi};
+		int ret = retx_fill(tx, block, size);
+		if (ret) return ret;
+	} else if (tx->submitted >= tx->length) {
+		if (!tx->pad) return -ENODATA;
+		*block = (struct s3_lte_srb1_tb){.sequence = 1023, .size = size, .ndi = ndi, .control = true,
+						 .pad = true};
+	} else {
+		*block = (struct s3_lte_srb1_tb){
+			.offset = tx->submitted, .sequence = tx->next_sequence, .size = size, .ndi = ndi,
+			.new_rlc_pdu = true,
+		};
+		size_t remaining = tx->length - tx->submitted;
+		size_t header = implicit_header + am_header;
+		const size_t tail = deferred ? tx->control_size : 0;	/* The tail STATUS owed */
+		if (tx->report_buffer && size > header + short_bsr_size && (size - header < remaining || tail)) {
+			size_t sent = size - header - short_bsr_size;
+			block->buffer_status = short_bsr(tx->logical_channel_group,
+							 (sent < remaining ? remaining - sent + am_header : 0) + tail);
+		}
+	}
+	block->rv = rv_of_irv[block->irv];
+	block->irv = (block->irv + 1U) % 4U;
+	block->transmissions++;
+	if (block->control) return srb1_control(tx, block, mac, size);
+	if (block->resend) return retx_build(tx, block, mac, size);
+	int used = srb1_data(tx, block, mac, size);
+	if (used >= 0) block->bytes = used;
+	return used;
+}
+
+uint16_t s3_lte_srb1_pending(const struct s3_lte_srb1_tx *tx, uint8_t *bsr)
+{
+	size_t data = tx->length > tx->submitted ? tx->length - tx->submitted : 0;
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		if (srb1_owed(&tx->harq[i])) data += tx->harq[i].bytes;
+	}
+	const size_t bytes = data + (tx->control_pending ? tx->control_size : 0);
+	/* Resends waiting count too (36.322 4.5). */
+	const size_t again = tx->retx && tx->retx->armed && tx->retx->queued ? retx_queued(tx->retx) + segment_header : 0;
+	*bsr = bytes + again ? short_bsr(tx->logical_channel_group, bytes + again + (data ? am_header : 0)) :
+		       (uint8_t)(tx->logical_channel_group << 6);
+	return (uint16_t)(bytes < UINT16_MAX ? bytes : UINT16_MAX);
+}
+
+bool s3_lte_knock_left(unsigned stops, unsigned after_msg4, unsigned window)
+{
+	return stops < S3_LTE_KNOCK_SESSION_STOPS && after_msg4 + S3_LTE_KNOCK_END_MS <= window;
+}
+
+bool s3_lte_knock_due(unsigned stops, bool bearer, unsigned noseed_run, unsigned after_msg4, unsigned window)
+{
+	return bearer && noseed_run >= 2 && s3_lte_knock_left(stops, after_msg4, window);
+}
+
+void s3_lte_session_start(struct s3_lte_session *s, unsigned now)
+{
+	*s = (struct s3_lte_session){.started = 1, .t0 = (uint16_t)now, .due = (uint16_t)(now + S3_LTE_SESSION_TICK_MS)};
+}
+
+enum s3_lte_session_do s3_lte_session_next(struct s3_lte_session *s, unsigned now, bool sent, bool answered)
+{
+	if (!s->due || now < s->due) return S3_LTE_SESSION_WAIT;
+	if (!sent) return S3_LTE_SESSION_FINISH;
+	if (!answered && now < s->reply_to) return S3_LTE_SESSION_WAIT;
+	s->started++;
+	s->reply_to = 0;
+	s->due = s->started < S3_LTE_SESSION_MAX ? (uint16_t)(s->t0 + s->started * S3_LTE_SESSION_TICK_MS) : 0;
+	return S3_LTE_SESSION_QUERY;
+}
+
+void s3_lte_session_sent(struct s3_lte_session *s, unsigned k, unsigned now)
+{
+	if (k >= s->started || (s->sent >> k) & 1U) return;
+	s->sent |= 1UL << k;
+	if (k + 1U == s->started) s->reply_to = (uint16_t)(now + S3_LTE_SESSION_REPLY_MS);
+}
+
+void s3_lte_srb1_knocked(struct s3_lte_srb1_tx *tx)
+{
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		struct s3_lte_srb1_tb *block = &tx->harq[i];
+		if (block->transmissions && !block->acknowledged && !block->control && block->bytes) {
+			block->ndi = S3_LTE_SRB1_NDI_FLUSHED;
+		} else {
+			*block = (struct s3_lte_srb1_tb){0};
+		}
+	}
+	tx->report_buffer = true;
+}
+
+int s3_lte_knock_anchor(uint64_t *msg4_cycle, unsigned msg4_subframe, uint64_t rar_cycle,
+			unsigned rar_subframe, uint32_t cycles_per_subframe)
+{
+	if (rar_cycle < *msg4_cycle) return -ERANGE;
+	const uint64_t d = (rar_cycle - *msg4_cycle + cycles_per_subframe / 2U) / cycles_per_subframe;
+	if ((msg4_subframe + d) % 10U != rar_subframe) return -ERANGE;
+	*msg4_cycle = rar_cycle - d * cycles_per_subframe;
+	return 0;
+}
+
+unsigned s3_lte_sr_skip(uint64_t *target, uint64_t now, uint32_t lead, uint32_t period)
+{
+	unsigned n = 0;
+	for (; (int64_t)(*target - now) < (int64_t)lead; n++) *target += period;
+	return n;
+}
+
+void s3_lte_srb1_drop_padding(struct s3_lte_srb1_tx *tx)
+{
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		struct s3_lte_srb1_tb *block = &tx->harq[i];
+		if (block->pad) *block = (struct s3_lte_srb1_tb){.ndi = block->ndi, .stale = true};
+	}
+}
+
+void s3_lte_srb1_transmitted(struct s3_lte_srb1_tx *tx, unsigned process,
+			    const struct s3_lte_srb1_tb *block)
+{
+	if (block->transmissions == 1 && block->new_rlc_pdu) {
+		if (tx->retx) retx_record(tx->retx, block);
+		tx->submitted += block->bytes;
+		tx->next_sequence = (tx->next_sequence + 1) & 1023U;
+	}
+	if (block->transmissions == 1 && block->bsr_only) tx->bsr_only = false;
+	else if (block->transmissions == 1 && block->control) tx->control_pending = false;
+	if (block->transmissions == 1 && (block->resend & S3_LTE_RLC_RESEND_NEW) && tx->retx) {
+		retx_commit(tx->retx, block);
+	}
+	/* A control block on a flushed block's process moves that block to an empty process first. */
+	if (block->transmissions == 1 && block->control && (tx->tail_again || block->bsr_only) &&
+	    srb1_owed(&tx->harq[process])) {
+		const int empty = srb1_empty(tx, process);
+		if (empty >= 0) {
+			tx->harq[empty] = tx->harq[process];
+			tx->harq[empty].ndi = S3_LTE_SRB1_NDI_FLUSHED;	/* not in that process's HARQ */
+		}
+	}
+	tx->harq[process] = *block;
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES && block->transmissions == 1 && !block->control; i++) {
+		struct s3_lte_srb1_tb *old = &tx->harq[i];
+		if (srb1_owed(old) && old->sequence == block->sequence &&
+		    old->offset == block->offset && old->so == block->so) *old = (struct s3_lte_srb1_tb){0};
+	}
+}
+
+void s3_lte_srb1_feedback(struct s3_lte_srb1_tx *tx, unsigned process, int ack)
+{
+	struct s3_lte_srb1_tb *block = &tx->harq[process];
+	if (ack == 1 && block->transmissions && !block->acknowledged) {
+		block->acknowledged = true;
+		tx->acknowledged += block->bytes;
+		if (block->buffer_status) tx->report_buffer = false;
+		/* The resume's STATUS is on the air; the same bytes go again as the tail. */
+		if (tx->tail_again && block->control && !block->bsr_only && !block->pad && !tx->control_pending) {
+			tx->tail_again = false;
+			tx->control_pending = tx->control_last = true;
+		}
+	}
+}
+
+int s3_lte_srb1_grant(struct s3_lte_srb1_tx *tx, unsigned process, unsigned ndi)
+{
+	if (process >= S3_LTE_FDD_UL_HARQ_PROCESSES || ndi > 1) return 0;
+	struct s3_lte_srb1_tb *block = &tx->harq[process];
+	if (block->stale && ndi != block->ndi) block->stale = false;
+	if (!block->transmissions || !block->acknowledged || block->confirmed) return 0;
+	if (ndi != block->ndi) {
+		block->confirmed = true;
+		tx->confirmed += block->bytes;
+		return 0;
+	}
+	block->acknowledged = false;
+	tx->acknowledged -= block->bytes;
+	if (block->buffer_status) tx->report_buffer = true;
+	return 1;
+}
+
+int s3_lte_srb1_queue(struct s3_lte_srb1_tx *tx, const uint8_t *pdcp, size_t length)
+{
+	if (length == 0 || length > S3_LTE_SRB_PDU_BYTES) return -EINVAL;
+	if (tx->submitted < tx->length) return -EBUSY;
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		const struct s3_lte_srb1_tb *block = &tx->harq[i];
+		if (block->transmissions && !block->acknowledged &&
+		    block->transmissions < S3_LTE_SRB1_MAX_HARQ_TX) return -EBUSY;
+	}
+	s3_lte_srb1_load(tx, pdcp, length);
+	return 0;
+}
+
+void s3_lte_srb1_load(struct s3_lte_srb1_tx *tx, const uint8_t *pdcp, size_t length)
+{
+	tx->pdcp = pdcp;
+	tx->length = length;
+	tx->submitted = tx->acknowledged = tx->confirmed = 0;
+	tx->report_buffer = true;
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		struct s3_lte_srb1_tb *block = &tx->harq[i];
+		*block = block->stale ? (struct s3_lte_srb1_tb){.ndi = block->ndi, .stale = true} :
+					(struct s3_lte_srb1_tb){0};
+	}
+}
+
+void s3_lte_rlc_retx_carry(struct s3_lte_rlc_retx *r, unsigned next_sn, const uint8_t *prev, unsigned prev_size)
+{
+	unsigned keep = 0;
+	while (keep < r->pdus && r->start[keep] < r->base) keep++;
+	const unsigned n = r->pdus - keep;
+	const bool whole = n && ((r->first_sn + r->pdus) & 1023U) == next_sn && r->start[keep] == r->base &&
+			   r->start[r->pdus] == r->base + prev_size && r->base + prev_size < 256U;
+	unsigned q = 0;
+	for (unsigned i = 0; i < r->queued; i++) {
+		if (whole && ((r->queue[i].sn - r->first_sn) & 1023U) >= keep) r->queue[q++] = r->queue[i];
+	}
+	r->queued = (uint8_t)q;
+	r->loops = 0;
+	if (!whole) {
+		r->first_sn = (uint16_t)next_sn;
+		r->pdus = r->base = 0;
+		r->prev = NULL;
+		return;
+	}
+	for (unsigned i = 0; i <= n; i++) r->start[i] = (uint8_t)(r->start[keep + i] - r->base);
+	memmove(r->count, r->count + keep, n);
+	memset(r->count + n, 0, sizeof(r->count) - n);
+	r->first_sn = (uint16_t)((r->first_sn + keep) & 1023U);
+	r->pdus = (uint8_t)n;
+	r->base = (uint8_t)prev_size;
+	r->prev = prev;
+}
+
+unsigned s3_lte_srb1_requeue(struct s3_lte_srb1_tx *tx, unsigned min_tx)
+{
+	struct s3_lte_rlc_retx *r = tx->retx;
+	unsigned bytes = 0;
+	for (unsigned i = 0; r && i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		struct s3_lte_srb1_tb *block = &tx->harq[i];
+		const unsigned k = (block->sequence - r->first_sn) & 1023U;
+		if (block->transmissions < min_tx || !block->transmissions || block->acknowledged || block->control ||
+		    !block->bytes || k >= r->pdus ||
+		    s3_lte_rlc_retx_queue(r, block->sequence, k, block->so, block->so + block->bytes, false) <= 0) {
+			continue;
+		}
+		block->acknowledged = true;
+		tx->acknowledged += block->bytes;
+		bytes += block->bytes;
+	}
+	return bytes;
+}
+
+int s3_lte_srb1_queue_carry(struct s3_lte_srb1_tx *tx, struct s3_lte_rlc_retx *r, uint8_t *const store[2],
+			    const uint8_t *pdcp, size_t length, bool force)
+{
+	if (length > S3_LTE_SRB_PDU_BYTES) return -ENOSPC;
+	if (tx->submitted < tx->length) return -EBUSY;
+	/* A block abandoned at maxHARQ-Tx un-ACKed (with force, any un-ACKed one) is owed. */
+	const unsigned queued = r->queued;
+	if (tx->retx == r) (void)s3_lte_srb1_requeue(tx, force ? 1U : S3_LTE_SRB1_MAX_HARQ_TX);
+	const int owed = tx->retx == r ? (int)(r->queued - queued) : 0;
+	/* forced: a block the record cannot take is left to RLC: the reply is never dropped. */
+	if (force) (void)s3_lte_srb1_delivered(tx);
+	const uint8_t *prev = tx->pdcp;
+	const size_t prev_size = tx->length;
+	const int ret = s3_lte_srb1_queue(tx, pdcp, length);
+	if (ret) return ret;
+	uint8_t *copy = prev == store[0] ? store[1] : store[0];
+	memmove(copy, pdcp, length);
+	tx->pdcp = copy;
+	if (tx->retx == r && prev) {
+		s3_lte_rlc_retx_carry(r, tx->next_sequence, prev, (unsigned)prev_size);
+		r->polls = 0;
+	} else {
+		*r = (struct s3_lte_rlc_retx){.enabled = true, .first_sn = (uint16_t)tx->next_sequence};
+		tx->retx = r;
+	}
+	return owed;
+}
+
+unsigned s3_lte_listen_next(unsigned earliest, uint8_t *covered)
+{
+	if (*covered == 0xffU) *covered = 0;
+	unsigned t = earliest;
+	while (*covered & (1U << (t % 8U))) t++;
+	*covered |= (uint8_t)(1U << (t % 8U));
+	return t;
+}
+
+unsigned s3_lte_srb1_acked(struct s3_lte_srb1_tx *tx, const struct s3_lte_rlc_status *status, unsigned delta)
+{
+	struct s3_lte_rlc_retx *r = tx->retx;
+	if (!status->nacks && status->ack_sn == tx->next_sequence && tx->submitted == tx->length) {
+		(void)s3_lte_srb1_delivered(tx);	/* All through: nothing to resend, no more polls */
+		if (r) r->queued = 0, r->polls = S3_LTE_RLC_POLLS;
+	}
+	if (!r) return 0;	/* the first PDU keeps no record */
+	s3_lte_rlc_retx_status(r, status, delta);
+	if (!r->queued) return 0;
+	s3_lte_srb1_drop_acked(tx);
+	return r->queued;
+}
+
+int s3_lte_srb1_tick(struct s3_lte_srb1_tx *tx, unsigned delta, unsigned t_poll)
+{
+	struct s3_lte_rlc_retx *r = tx->retx;
+	int ret = 0;
+	if (!r) return 0;
+	if (!r->pdus || r->queued || tx->submitted < tx->length || r->polls >= S3_LTE_RLC_POLLS) {
+		r->poll_at = 0;
+	} else if (!r->poll_at) {
+		r->poll_at = (uint16_t)(delta + 1U);	/* the SDU's last PDU (P = 1) or resend is out */
+	} else if (delta + 1U >= r->poll_at + t_poll) {
+		const unsigned k = r->pdus - 1U;
+		r->poll_at = 0;
+		r->polls++;
+		ret = s3_lte_rlc_retx_queue(r, (r->first_sn + k) & 1023U, k, 0, r->start[k + 1] - r->start[k], true) > 0;
+	}
+	if ((r->queued != 0) != r->armed) s3_lte_srb1_resend_arm(tx, r->queued != 0);
+	return ret;
+}
+
+void s3_lte_srb1_drop_acked(struct s3_lte_srb1_tx *tx)
+{
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		if (tx->harq[i].acknowledged) tx->harq[i] = (struct s3_lte_srb1_tb){0};
+	}
+}
+
+int s3_lte_srb1_delivered(struct s3_lte_srb1_tx *tx)
+{
+	if (tx->submitted < tx->length) return -EBUSY;
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		struct s3_lte_srb1_tb *block = &tx->harq[i];
+		if (!block->transmissions) continue;
+		if (block->buffer_status && !block->acknowledged) tx->report_buffer = false;
+		block->acknowledged = block->confirmed = true;
+	}
+	tx->acknowledged = tx->confirmed = tx->submitted;
+	return 0;
+}
+
+int s3_lte_srb1_control(struct s3_lte_srb1_tx *tx, const uint8_t *pdu, size_t size)
+{
+	if (size == 0 || size > sizeof(tx->control)) return -EINVAL;
+	memcpy(tx->control, pdu, size);
+	tx->control_size = (uint8_t)size;
+	tx->control_lcid = 0;
+	tx->control_pending = true;
+	tx->control_last = tx->tail_again = false;
+	return 0;
+}
+
+uint32_t s3_lte_ta_near(const struct s3_lte_ta *ta, uint32_t t)
+{
+	if (!ta->ref || t + S3_LTE_TA_PERIOD / 2U < ta->ref) return ta->ref;
+	return ta->ref + (t + S3_LTE_TA_PERIOD / 2U - ta->ref) / S3_LTE_TA_PERIOD * S3_LTE_TA_PERIOD;
+}
+
+uint32_t s3_lte_ta_aim(const struct s3_lte_ta *ta, uint32_t from, unsigned step)
+{
+	if (!ta->ref) return 0;
+	if (from <= ta->row_at) from = ta->row_at + 1U;
+	for (uint32_t c = s3_lte_ta_near(ta, from);; c += S3_LTE_TA_PERIOD) {
+		if (ta->deadline && c > ta->deadline && ta->seen_at < ta->deadline) return 0;
+		if (ta->fired_at >= c && ta->fired_at <= c + S3_LTE_TA_SPAN) continue;
+		for (unsigned k = 0; k <= 4U * S3_LTE_TA_COPY; k += step) {
+			/* Until one is decoded, ref is the early first copy. */
+			const uint32_t copy = c + k + (k && !ta->seen_at);
+			if (copy >= from) return copy;
+		}
+	}
+}
+
+void s3_lte_ta_sighted(struct s3_lte_ta *ta, uint32_t t, bool sure)
+{
+	const uint32_t c = s3_lte_ta_near(ta, t);
+	const bool near = c && t + 1U >= c && t <= c + S3_LTE_TA_SPAN && (t + 1U - c) % S3_LTE_TA_COPY <= 2U;
+	if (!sure && c && !near) return;
+	ta->seen_at = t;
+	ta->ref = near ? t - (t + 1U - c) / S3_LTE_TA_COPY * S3_LTE_TA_COPY : t;
+}
+
+size_t s3_lte_srb1_owed_bytes(const struct s3_lte_srb1_tx *tx)
+{
+	size_t bytes = 0;
+	for (unsigned i = 0; i < S3_LTE_FDD_UL_HARQ_PROCESSES; i++) {
+		const struct s3_lte_srb1_tb *block = &tx->harq[i];
+		if (srb1_owed(block) && !block->acknowledged && !block->control) bytes += block->bytes;
+	}
+	return bytes;
+}
