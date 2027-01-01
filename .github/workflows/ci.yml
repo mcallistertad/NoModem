@@ -51,6 +51,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc-multilib tshark python3-cryptography python3-numpy
+      - name: "Original ESP32: offline LTE broadcasts, NR synchronization and UART frames"
+        run: PYTHON=/usr/bin/python3 sh scripts/esp32_scan/native/test.sh
       - name: "cell_scan: overlapping FDD bands"
         working-directory: apps/cell_scan
         run: |
