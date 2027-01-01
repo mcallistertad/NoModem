@@ -220,6 +220,8 @@ def main(argv=None):
         parser.error("Use --mhz for a recording")
     if args.verify and (not args.port or args.rate != RATE):
         parser.error("--verify needs live 16 MS/s input")
+    if args.verify and args.bursts is not None and args.bursts < 2:
+        parser.error("--verify needs at least two initial bursts per tune")
     if args.verify_bursts is not None and (not args.verify or args.verify_bursts < 2):
         parser.error("--verify-bursts requires --verify and a count of at least two")
     if args.verify_bursts is None:

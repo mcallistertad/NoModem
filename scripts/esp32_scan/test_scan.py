@@ -22,7 +22,8 @@ else:
 class ScanTests(unittest.TestCase):
     def test_invalid_args_do_not_open_port(self):
         for args in (["--rate", "80000000"], ["--mhz", "900"], ["--bursts", "0"],
-                     ["--verify", "--rate", "40000000"], ["--scs", "30"]):
+                     ["--verify", "--rate", "40000000"], ["--scs", "30"],
+                     ["--verify", "--bursts", "1"], ["--verify", "--verify-bursts", "1"]):
             with self.subTest(args=args), patch.object(scan, "connect") as connect, \
                     redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
                 scan.main(["--port", "mock", "--mhz", "2140"] + args)
@@ -90,6 +91,24 @@ class ScanTests(unittest.TestCase):
         rx.capture.assert_called_with(scan.CHECK_RATE)
         self.assertEqual([(c["pci"], c["hits"], c.get("check_hits")) for c in stats["cells"]],
                          [(1, 1, None), (358, 2, 2)])
+
+    def test_verify_requires_two_matching_bursts_at_each_rate(self):
+        x = test_nr.burst(377, 15, 162000)
+        y = test_nr.burst(377, 15, 162000, rate=scan.CHECK_RATE)
+        # A reversed spectrum with the same PCI is a different observation.
+        for last, hits, verified in ((y, 2, 1), (y.conj(), 1, 0)):
+            with self.subTest(hits=hits):
+                rx = Mock(retries=0)
+                rx.capture.side_effect = [x, x, y, last]
+                output = io.StringIO()
+                with patch.object(scan, "connect", return_value=nullcontext(rx)), \
+                        redirect_stdout(output), redirect_stderr(io.StringIO()):
+                    scan.main(["--port", "mock", "--mhz", "2112.15", "--nr", "--bursts", "2",
+                               "--verify", "--verify-bursts", "2"])
+                report = output.getvalue()
+                self.assertIn(f"{hits}/2 hits at 40 MS/s", report)
+                self.assertIn(f"{verified} repeated at both 16 and 40 MS/s", report)
+                self.assertEqual("inconclusive" in report, not verified)
 
 
 if __name__ == "__main__":

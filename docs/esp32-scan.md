@@ -103,6 +103,29 @@ pass checks synchronization at 40 MS/s separately.
   measured timing and frequency error. It checks subframe 0 for MIB and
   subframe 5 for SIB1. Every decode uses samples from one burst.
 
+## Verify the receiver after flashing
+
+In the authorized lab, use the port and host helper from the steps above.
+These sweeps cover upper Band 3, Band 1 and Band 7. Each command releases
+the receiver when it finishes.
+
+```sh
+(
+    set -e
+    for mode in --details --nr; do
+        for band in 3 1 7; do
+            .build/lte-venv/bin/python scripts/esp32_scan/scan.py \
+                --port "$port" --band "$band" "$mode" --verify
+        done
+    done
+)
+```
+
+Check the count of matches repeated at both rates. The scanner only takes
+40 MS/s captures for carriers that repeat at 16 MS/s. With `--verify`,
+both `--bursts` and `--verify-bursts` must be at least two. A sweep with
+no repeated matches leaves the second rate untested.
+
 ## Read the results
 
 - **Single candidate** means one burst contained matching PSS and SSS. The
