@@ -42,6 +42,7 @@ static struct {
 	bool lose_dci;			/* The DL block's DCIs too, not only its PDSCH */
 	unsigned lose_copies;		/* Bit j: copy j of every DL block */
 	unsigned percent;		/* Each DL copy and UL block at random */
+	bool beside;			/* A STATUS stands before the data in each of the UE's blocks, as a modem may do it */
 	bool gone;			/* The UE hears and sends nothing any more */
 	/* Counts */
 	unsigned blocks, heard, empty_new, sent, grants, events;
@@ -262,6 +263,21 @@ static void downlink(uint32_t f)
 	air.blocks++;
 }
 
+/* Puts a STATUS for SRB1 before all else in a block. */
+static void put_beside(uint8_t *mac, uint16_t *size)
+{
+	size_t at = 0;
+	uint8_t head;
+	do {
+		head = mac[at++];
+		if ((head & 0x20U) && (head & 0x1fU) < 26) at += mac[at] & 0x80U ? 2 : 1;
+	} while (head & 0x20U);
+	memmove(mac + at + 4, mac + at, *size - at);
+	memmove(mac + 2, mac, at);
+	mac[0] = 0x21, mac[1] = 2, mac[at + 2] = mac[at + 3] = 0;
+	*size += 4;
+}
+
 static void step(void)
 {
 	const uint32_t f = air.frame;
@@ -273,6 +289,7 @@ static void step(void)
 		air.decoded = none;
 		for (unsigned i = 0; i < 16; i++) rnd[i] = (uint8_t)rand();
 		if (air.rx >= 0) {
+			if (air.beside && air.ul_size[air.rx] + 4U <= sizeof(air.ul[0])) put_beside(air.ul[air.rx], &air.ul_size[air.rx]);
 			air.events |= 1U << tower_conn_ul(&conn, f, air.ul[air.rx], air.ul_size[air.rx], rnd);
 			if (!overlay && air.grant == none) downlink(f);	/* Its turn comes before the next grant */
 			if (conn.more) grant();
@@ -699,6 +716,7 @@ static void msg3_kinds(void)
 }
 
 /* Text messages over the air model: to a connected phone, from it, and to an idle one that comes back with a Service Request. */
+static bool commanded(void) { return t.state == TOWER_ATTACH_NAS_SMC; }
 static bool texted(void) { return !conn.net->post.boxes[0].size && attached(); }
 static void known_phone(void)
 {
@@ -727,6 +745,18 @@ static void known_phone(void)
 	ok = run(2 * TOWER_CONN_YIELD, over);
 	printf("    a text for the other phone: the quiet one is released after %u frames\n", air.frame - from);
 	check(ok && tower_page(&net, &(struct tower_sub){.imsi = "001010000000001"}, 1, 0, page) == -1, "one connection at a time: it makes room");
+
+	/* It signs in anew and is gone after the Security Mode Command: the old keys stay, and so do their counts, or a key stream would be used twice. */
+	const struct s3_lte_nas_sec before = ue.s.nas;
+	const struct s3_lte_bearer had = ue.s.bearer;
+	const struct tower_ue old = ues[0];
+	start(&net, &sub, -1);
+	ok = run(1000, commanded);
+	air.gone = true;
+	ok = ok && run(3000, over);
+	printf("    the old keys' counts: down %u, was %u; up %u, was %u\n", ues[0].nas_dl, old.nas_dl, ues[0].nas_ul, old.nas_ul);
+	check(ok && ues[0].here && ues[0].nas_dl == old.nas_dl && ues[0].nas_ul == old.nas_ul && !memcmp(ues[0].kasme, old.kasme, sizeof(old.kasme)), "a sign-in that breaks off leaves the old keys and their counts as they were");
+	ue.s.nas = before, ue.s.bearer = had;
 
 	for (unsigned percent = 0; percent <= 20; percent += 20) {
 		unsigned back = 0, frames = 0;
@@ -810,6 +840,9 @@ int main(void)
 	printf("    %u frames in all, %u DL blocks, %u UL blocks\n", frames, blocks, sent);
 	start(&net_eea2, &sub, 0);
 	check(session(90) && conn.k == 1, "a new connection right after: attach again, ping of 90 bytes (3 DL blocks, 2 UL)");
+	start(&net_eea2, &sub, 0);
+	air.beside = true;
+	check(session(56) && conn.k == 1, "a STATUS before the data in each block of the UE: the same");
 
 	printf("    uplink HARQ: %u grants, the same process again after %u frames at the earliest\n", air.grants, harq.gap);
 	check(harq.kept == 0, "uplink HARQ, maxHARQ-Tx 5: every grant finds its process empty and brings new data");
